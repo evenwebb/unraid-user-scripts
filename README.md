@@ -67,7 +67,7 @@ Folders [auto-sync on push to `main`](.github/workflows/sync-user-scripts-folder
 | Script | Description |
 |:-------|:------------|
 | **queue-sync-nzbget.sh** | Remove stale *arr queue items when NZBGet lost the download |
-| **language-guard-radarr.sh** | Fix Radarr movies with wrong audio language |
+| **language-guard-radarr.sh** | Quarantine movies missing English or original audio and stage verified replacements through NZBGet |
 | **language-guard-sonarr.sh** | Quarantine episodes with confirmed non-English audio and stage verified replacements through NZBGet |
 | **update-radarr-profiles.sh** | Set Radarr quality profiles by movie release year |
 | **update-sonarr-profiles.sh** | Set Sonarr quality profiles by series airing status |
