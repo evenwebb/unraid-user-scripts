@@ -1,0 +1,28 @@
+# Language Guard Sonarr
+
+Install the matching User Scripts folder and start with `DRY_RUN="1"`. It
+probes recent monitored imports without changing the library or queuing jobs.
+Set `SCAN_MODE="backfill"` for a manual library scan, then return it to
+`recent` for scheduled runs. Requires Python 3.9+ and ffprobe on the Unraid
+host. Credentials belong in the installed script's local configuration.
+
+Set the library and completed-download path mappings for both containers.
+Create a dedicated NZBGet category and ensure it is outside all Sonarr
+download-client categories and category filters. Both Sonarr and the Unraid
+host must see the completed staging files. Set a quarantine directory outside
+all Plex and Sonarr libraries on the same filesystem as the original file.
+
+After reviewing the dry run, set `DRY_RUN="0"` and schedule the script. If
+updating through the repo's config-merging updater, check the installed
+`DRY_RUN` value since the updater can preserve a previous live setting.
+Each run checks prior NZBGet jobs and advances pending imports. The script
+keeps state under appdata, tries at most three distinct alternatives by
+default, and limits download submissions per run. Shared episode files and
+untagged staged audio go to manual review. An English audio tag is metadata,
+so verification depends on the track being correctly tagged.
+
+Quarantined originals and completed staged files are retained for recovery
+and manual cleanup. Quarantined files are under a subdirectory named for the
+original Sonarr file ID. If an episode becomes missing after quarantine,
+Sonarr's independent RSS or search activity can still import a release.
+The guard checks for a different library file before submitting its own import.
