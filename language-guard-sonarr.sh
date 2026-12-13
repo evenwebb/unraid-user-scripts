@@ -9,14 +9,16 @@ SONARR_API_KEY=""
 NZBGET_URL=""
 NZBGET_USERNAME=""
 NZBGET_PASSWORD=""
-DRY_RUN="1"
+DRY_RUN="1" # 1 = preview only; 0 = allow downloads and imports
 TARGET_EPISODE_ID="" # Optional Sonarr episode ID for a single-episode run
-FILE_POLICY="keep" # keep or quarantine
-SCAN_MODE="recent" # recent or backfill
-LOOKBACK_DAYS="7"
-MAX_ATTEMPTS="3"
-MAX_DOWNLOADS_PER_RUN="3"
-RETRY_MINUTES="60"
+# keep: Leave the current file in the library until a verified replacement is imported.
+# quarantine: Move it out of the library first; requires a same-filesystem QUARANTINE_DIR.
+FILE_POLICY="keep"
+SCAN_MODE="recent" # recent = recent imports; backfill = monitored library; resume = saved jobs only
+LOOKBACK_DAYS="7" # Days of import history to check in recent mode
+MAX_ATTEMPTS="3" # Limit on distinct replacement candidates per file
+MAX_DOWNLOADS_PER_RUN="3" # Limit on new staging jobs per run
+RETRY_MINUTES="60" # Minimum wait before another replacement search
 STATE_DIR="/mnt/user/appdata/sonarr-language-guard"
 QUARANTINE_DIR="" # Outside every Plex and Sonarr library, on the same filesystem
 SONARR_MEDIA_PREFIX="" # Container path for the library
@@ -36,7 +38,7 @@ export RETRY_MINUTES STATE_DIR QUARANTINE_DIR SONARR_MEDIA_PREFIX HOST_MEDIA_PRE
 export SONARR_MEDIA_PREFIX_2 HOST_MEDIA_PREFIX_2
 export NZBGET_STAGING_PREFIX HOST_STAGING_PREFIX SONARR_STAGING_PREFIX STAGING_CATEGORY
 umask 077
-exec python3 - <<'PYTHON'
+exec python3 -u - <<'PYTHON'
 import base64
 import fcntl
 import json
@@ -275,6 +277,7 @@ def import_verified(job, download):
     command = sonarr("command", {"name": "ManualImport", "files": [file], "importMode": "copy"})
     job.update(status="importing", command=command["id"])
     save()
+    print(f"Episode {job['episode']}: submitted Sonarr import command {command['id']}")
 
 
 def advance(job, downloads, budget):
@@ -299,10 +302,14 @@ def advance(job, downloads, budget):
         if entry is None:
             review(job, "Staged NZBGet job is missing")
         elif entry["Status"].startswith("SUCCESS/"):
+            print(f"Episode {job['episode']}: NZBGet job {job['nzbid']} completed; checking staged audio")
             import_verified(job, entry)
         elif entry["Status"].startswith(("FAILURE/", "DELETED/")):
+            print(f"Episode {job['episode']}: NZBGet job {job['nzbid']} ended with {entry['Status']}; will consider another release")
             job.update(status="waiting", nzbid=None)
             save()
+        else:
+            print(f"Episode {job['episode']}: NZBGet job {job['nzbid']} is {entry['Status']}")
         return 0
     if status == "import_submitting":
         review(job, "Check Sonarr before retrying the prior import submission")
@@ -348,7 +355,7 @@ def run():
         required.append("QUARANTINE_DIR")
     if missing := [name for name in required if not cfg.get(name)]:
         raise ValueError("Configure: " + ", ".join(missing))
-    if cfg["DRY_RUN"] not in ("0", "1") or cfg["FILE_POLICY"] not in ("quarantine", "keep") or cfg["SCAN_MODE"] not in ("recent", "backfill"):
+    if cfg["DRY_RUN"] not in ("0", "1") or cfg["FILE_POLICY"] not in ("quarantine", "keep") or cfg["SCAN_MODE"] not in ("recent", "backfill", "resume"):
         raise ValueError("Invalid DRY_RUN, FILE_POLICY or SCAN_MODE")
     mappings = media_mappings()
     if cfg["FILE_POLICY"] == "quarantine" and any(
@@ -362,10 +369,17 @@ def run():
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         if state_file.exists():
             jobs.update(json.loads(state_file.read_text()))
+        selected = [job for job in jobs.values()
+                    if not target_episode or job["episode"] == int(target_episode)]
+        pending = [job for job in selected if job["status"] not in ("review", "done")]
+        print(f"{'DRY RUN' if dry else 'LIVE'}: {len(pending)} pending job(s) in {state_file}")
+        if cfg["SCAN_MODE"] == "resume" and not pending:
+            print("No matching pending jobs to resume. Check STATE_DIR and TARGET_EPISODE_ID.")
+            return
         downloads = []
         if not dry:
             downloads = nzbget("listgroups") + nzbget("history")
-        for ep in discover():
+        for ep in (() if cfg["SCAN_MODE"] == "resume" else discover()):
             file_id = ep.get("episodeFileId")
             if not ep["monitored"] or not file_id or str(file_id) in jobs:
                 continue

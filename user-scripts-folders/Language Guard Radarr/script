@@ -9,13 +9,15 @@ RADARR_API_KEY=""
 NZBGET_URL=""
 NZBGET_USERNAME=""
 NZBGET_PASSWORD=""
-DRY_RUN="1"
-FILE_POLICY="keep" # keep or quarantine
-SCAN_MODE="recent" # recent or backfill
-LOOKBACK_DAYS="7"
-MAX_ATTEMPTS="3"
-MAX_DOWNLOADS_PER_RUN="3"
-RETRY_MINUTES="60"
+DRY_RUN="1" # 1 = preview only; 0 = allow downloads and imports
+# keep: Leave the current file in the library until a verified replacement is imported.
+# quarantine: Move it out of the library first; requires a same-filesystem QUARANTINE_DIR.
+FILE_POLICY="keep"
+SCAN_MODE="recent" # recent = recent imports only; backfill = scan monitored library files
+LOOKBACK_DAYS="7" # Days of import history to check in recent mode
+MAX_ATTEMPTS="3" # Limit on distinct replacement candidates per file
+MAX_DOWNLOADS_PER_RUN="3" # Limit on new staging jobs per run
+RETRY_MINUTES="60" # Minimum wait before another replacement search
 STATE_DIR="/mnt/user/appdata/radarr-language-guard"
 QUARANTINE_DIR="" # Outside every Plex and Radarr library, on the same filesystem
 RADARR_MEDIA_PREFIX="" # Container path for the library
