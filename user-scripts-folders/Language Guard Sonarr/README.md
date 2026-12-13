@@ -25,8 +25,10 @@ updating through the repo's config-merging updater, check the installed
 `DRY_RUN` value since the updater can preserve a previous live setting.
 Each run checks prior NZBGet jobs and advances pending imports. The script
 keeps state under appdata, tries at most three distinct alternatives by
-default, and limits download submissions per run. Shared episode files and
-untagged staged audio go to manual review. An English audio tag is metadata,
+default, and limits download submissions per run. Shared episode files
+need manual review. Untagged staged candidates are
+skipped and count toward the retry limit. Exhausted jobs are grouped into
+one notification per run. An English audio tag is metadata,
 so verification depends on the track being correctly tagged.
 
 Quarantined originals and completed staged files are retained for recovery

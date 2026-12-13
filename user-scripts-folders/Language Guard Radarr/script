@@ -76,6 +76,7 @@ unknown = {"", "und", "unk", "unknown", "zxx", "mul", "mis"}
 state_dir = Path(cfg["STATE_DIR"])
 state_file = state_dir / "radarr-jobs.json"
 jobs = {}
+exhausted_jobs = []
 
 
 def request(url, headers, payload=None):
@@ -250,7 +251,9 @@ def import_verified(job, download):
         return
     language, verified = audio(path, job["languages"])
     if language == "unknown":
-        review(job, "Staged audio has no reliable language tag", notify_user=False)
+        print(f"Movie {job['movie']}: skipping staged candidate with untagged or inconclusive audio")
+        job.update(status="waiting", nzbid=None)
+        save()
         return
     if language != "acceptable":
         job.update(status="waiting", nzbid=None)
@@ -322,7 +325,8 @@ def advance(job, downloads, budget):
     if time.time() < job.get("retry_after", 0):
         return 0
     if max(len(job["attempts"]) - 1, job.get("search_misses", 0)) >= int(cfg["MAX_ATTEMPTS"]):
-        review(job, "Retry limit reached")
+        review(job, "Retry limit reached; no verified replacement", notify_user=False)
+        exhausted_jobs.append(job["movie"])
     elif budget > 0:
         return int(queue(job))
     return 0
@@ -400,6 +404,18 @@ def run():
             except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as error:
                 detail = f"HTTP {error.code}" if isinstance(error, HTTPError) else type(error).__name__
                 print(f"Movie {job['movie']}: step failed ({detail}); state kept for next run")
+
+        if exhausted_jobs:
+            ids = ", ".join(str(item) for item in exhausted_jobs[:20])
+            if len(exhausted_jobs) > 20:
+                ids += f", and {len(exhausted_jobs) - 20} more"
+            message = f"No verified replacement for {len(exhausted_jobs)} movie(s). IDs: {ids}"
+            print(message, flush=True)
+            notify = Path("/usr/local/emhttp/webGui/scripts/notify")
+            if notify.is_file():
+                subprocess.run([str(notify), "-e", "Radarr Language Guard", "-s",
+                                "Replacement retries exhausted", "-d", message, "-i", "warning"],
+                               check=False, timeout=15)
 
 
 try:

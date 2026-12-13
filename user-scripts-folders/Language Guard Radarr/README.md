@@ -17,6 +17,8 @@ original language. Unknown original languages and inconclusive audio tags
 require review. Language verification uses track tags, which can be wrong.
 The guard uses Radarr's manual import preview to match a staged file to the
 exact movie before requesting import.
+Untagged staged candidates count toward the retry limit. Exhausted jobs
+are grouped into one notification per run.
 
 Use `SCAN_MODE="recent"` on a schedule and `backfill` for a manual full
 scan. Live mode caps download attempts and keeps its state in a separate
