@@ -7,6 +7,9 @@ Set `SCAN_MODE="backfill"` for a manual library scan, then return it to
 host. Credentials belong in the installed script's local configuration.
 
 Set the library and completed-download path mappings for both containers.
+Use `SONARR_MEDIA_PREFIX_2` and `HOST_MEDIA_PREFIX_2` for a second library.
+Set both to the same path if Sonarr sees the library at its Unraid host path.
+Files outside the configured mappings are logged and skipped.
 Create a dedicated NZBGet category and ensure it is outside all Sonarr
 download-client categories and category filters. Both Sonarr and the Unraid
 host must see the completed staging files. Set a quarantine directory outside

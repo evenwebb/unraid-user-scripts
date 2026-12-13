@@ -20,6 +20,8 @@ STATE_DIR="/mnt/user/appdata/sonarr-language-guard"
 QUARANTINE_DIR="" # Outside every Plex and Sonarr library, on the same filesystem
 SONARR_MEDIA_PREFIX="" # Container path for the library
 HOST_MEDIA_PREFIX="" # Corresponding Unraid path
+SONARR_MEDIA_PREFIX_2="" # Optional second library path inside Sonarr
+HOST_MEDIA_PREFIX_2="" # Corresponding Unraid path
 NZBGET_STAGING_PREFIX="" # Completed path reported by NZBGet
 HOST_STAGING_PREFIX="" # Same completed path on Unraid
 SONARR_STAGING_PREFIX="" # Same completed path inside Sonarr
@@ -29,6 +31,7 @@ STAGING_CATEGORY="language-staging"
 export SONARR_URL SONARR_API_KEY NZBGET_URL NZBGET_USERNAME NZBGET_PASSWORD
 export DRY_RUN FILE_POLICY SCAN_MODE LOOKBACK_DAYS MAX_ATTEMPTS MAX_DOWNLOADS_PER_RUN
 export RETRY_MINUTES STATE_DIR QUARANTINE_DIR SONARR_MEDIA_PREFIX HOST_MEDIA_PREFIX
+export SONARR_MEDIA_PREFIX_2 HOST_MEDIA_PREFIX_2
 export NZBGET_STAGING_PREFIX HOST_STAGING_PREFIX SONARR_STAGING_PREFIX STAGING_CATEGORY
 umask 077
 exec python3 - <<'PYTHON'
@@ -91,6 +94,29 @@ def mapped(path, source, destination):
     if ".." in relative.parts:
         raise ValueError("Unexpected parent directory in media path")
     return Path(destination) / relative
+
+
+def media_mappings():
+    pairs = [(cfg["SONARR_MEDIA_PREFIX"], cfg["HOST_MEDIA_PREFIX"]),
+             (cfg["SONARR_MEDIA_PREFIX_2"], cfg["HOST_MEDIA_PREFIX_2"])]
+    for source, destination in pairs:
+        if (source or destination) and not all(Path(path).is_absolute() for path in (source, destination)):
+            raise ValueError("Each configured media mapping needs two absolute paths")
+    return sorted((pair for pair in pairs if pair[0]),
+                  key=lambda pair: len(Path(pair[0]).parts), reverse=True)
+
+
+def mapped_media(path):
+    candidate = Path(path)
+    if not candidate.is_absolute() or ".." in candidate.parts:
+        return None
+    for source, destination in media_mappings():
+        if candidate.is_relative_to(source):
+            host = mapped(path, source, destination)
+            if host.resolve().is_relative_to(Path(destination).resolve()):
+                return host
+            break
+    return None
 
 
 def audio(path):
@@ -285,7 +311,10 @@ def advance(job, downloads, budget):
                 review(job, "Sonarr did not register the replacement")
             else:
                 file = sonarr(f"episodefile/{file_id}")
-                path = mapped(file["path"], cfg["SONARR_MEDIA_PREFIX"], cfg["HOST_MEDIA_PREFIX"])
+                path = mapped_media(file["path"])
+                if path is None:
+                    review(job, "Imported library file has no safe media mapping")
+                    return 0
                 if audio(path) != "english":
                     review(job, "Could not verify the imported library file")
                 else:
@@ -313,7 +342,11 @@ def run():
         raise ValueError("Configure: " + ", ".join(missing))
     if cfg["DRY_RUN"] not in ("0", "1") or cfg["FILE_POLICY"] not in ("quarantine", "keep") or cfg["SCAN_MODE"] not in ("recent", "backfill"):
         raise ValueError("Invalid DRY_RUN, FILE_POLICY or SCAN_MODE")
-    if cfg["FILE_POLICY"] == "quarantine" and Path(cfg["QUARANTINE_DIR"]).resolve().is_relative_to(Path(cfg["HOST_MEDIA_PREFIX"]).resolve()):
+    mappings = media_mappings()
+    if cfg["FILE_POLICY"] == "quarantine" and any(
+        Path(cfg["QUARANTINE_DIR"]).resolve().is_relative_to(Path(destination).resolve())
+        for _, destination in mappings
+    ):
         raise ValueError("Quarantine must be outside the mapped library")
     if not dry:
         state_dir.mkdir(parents=True, exist_ok=True)
@@ -329,9 +362,9 @@ def run():
             if not ep["monitored"] or not file_id or str(file_id) in jobs:
                 continue
             file = sonarr(f"episodefile/{file_id}")
-            path = mapped(file["path"], cfg["SONARR_MEDIA_PREFIX"], cfg["HOST_MEDIA_PREFIX"])
-            if not path.resolve().is_relative_to(Path(cfg["HOST_MEDIA_PREFIX"]).resolve()):
-                alert({"episode": ep["id"]}, "Library file resolves outside the mapped library")
+            path = mapped_media(file["path"])
+            if path is None:
+                print(f"Episode {ep['id']}: skipping unmapped library path {file['path']}")
                 continue
             try:
                 language = audio(path)
