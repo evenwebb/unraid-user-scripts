@@ -6,9 +6,11 @@ on the Unraid host. Set the host and container path pairs for the library
 and completed staging directory.
 
 Use a dedicated NZBGet category, `radarr-language-staging` by default,
-outside both Radarr and Sonarr's normal import categories. Point
-`QUARANTINE_DIR` outside every Plex and Arr library, on the same filesystem
-as the movie files. Radarr needs access to the completed staging directory.
+outside both Radarr and Sonarr's normal import categories. Radarr needs
+access to the completed staging directory. The default `FILE_POLICY="keep"`
+leaves the original in place until Radarr imports a verified replacement.
+If you opt into quarantine, point `QUARANTINE_DIR` outside every Plex and
+Arr library, on the same filesystem as the movie files.
 
 The guard keeps movies with English audio or audio in Radarr's recorded
 original language. Unknown original languages and inconclusive audio tags
