@@ -10,7 +10,8 @@ NZBGET_URL=""
 NZBGET_USERNAME=""
 NZBGET_PASSWORD=""
 DRY_RUN="1"
-FILE_POLICY="quarantine" # quarantine or keep
+TARGET_EPISODE_ID="" # Optional Sonarr episode ID for a single-episode run
+FILE_POLICY="keep" # keep or quarantine
 SCAN_MODE="recent" # recent or backfill
 LOOKBACK_DAYS="7"
 MAX_ATTEMPTS="3"
@@ -30,6 +31,7 @@ STAGING_CATEGORY="language-staging"
 
 export SONARR_URL SONARR_API_KEY NZBGET_URL NZBGET_USERNAME NZBGET_PASSWORD
 export DRY_RUN FILE_POLICY SCAN_MODE LOOKBACK_DAYS MAX_ATTEMPTS MAX_DOWNLOADS_PER_RUN
+export TARGET_EPISODE_ID
 export RETRY_MINUTES STATE_DIR QUARANTINE_DIR SONARR_MEDIA_PREFIX HOST_MEDIA_PREFIX
 export SONARR_MEDIA_PREFIX_2 HOST_MEDIA_PREFIX_2
 export NZBGET_STAGING_PREFIX HOST_STAGING_PREFIX SONARR_STAGING_PREFIX STAGING_CATEGORY
@@ -49,6 +51,7 @@ from urllib.request import Request, urlopen
 
 cfg = os.environ
 dry = cfg["DRY_RUN"] == "1"
+target_episode = cfg["TARGET_EPISODE_ID"]
 english = {"en", "eng", "english"}
 unknown = {"", "und", "unk", "unknown", "zxx", "mul", "mis"}
 state_dir = Path(cfg["STATE_DIR"])
@@ -164,6 +167,9 @@ def quarantine(job):
 
 
 def discover():
+    if target_episode:
+        yield sonarr(f"episode/{target_episode}")
+        return
     if cfg["SCAN_MODE"] == "backfill":
         for series in sonarr("series"):
             if series["monitored"]:
@@ -234,11 +240,11 @@ def import_verified(job, download):
     dest = download["DestDir"]
     host = mapped(dest, cfg["NZBGET_STAGING_PREFIX"], cfg["HOST_STAGING_PREFIX"])
     container = mapped(dest, cfg["NZBGET_STAGING_PREFIX"], cfg["SONARR_STAGING_PREFIX"])
-    params = urlencode({"folder": str(container), "seriesId": job["series"],
-                        "filterExistingFiles": "false"})
+    params = urlencode({"folder": str(container), "filterExistingFiles": "false"})
     candidates = sonarr("manualimport?" + params)
     matches = [item for item in candidates
-               if [ep["id"] for ep in item.get("episodes", [])] == [job["episode"]]]
+               if (item.get("series") or {}).get("id") == job["series"]
+               and [ep["id"] for ep in item.get("episodes", [])] == [job["episode"]]]
     if len(matches) != 1:
         review(job, "Staged files did not map uniquely to the exact episode")
         return
@@ -332,6 +338,8 @@ def advance(job, downloads, budget):
 
 
 def run():
+    if target_episode and (not target_episode.isascii() or not target_episode.isdecimal() or int(target_episode) < 1):
+        raise ValueError("TARGET_EPISODE_ID must be a positive Sonarr episode ID")
     required = ["SONARR_URL", "SONARR_API_KEY", "SONARR_MEDIA_PREFIX", "HOST_MEDIA_PREFIX"]
     if not dry:
         required += ["NZBGET_URL", "NZBGET_USERNAME", "NZBGET_PASSWORD", "NZBGET_STAGING_PREFIX",
@@ -396,6 +404,8 @@ def run():
             return
         budget = int(cfg["MAX_DOWNLOADS_PER_RUN"])
         for job in jobs.values():
+            if target_episode and job["episode"] != int(target_episode):
+                continue
             try:
                 budget -= advance(job, downloads, budget)
             except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as error:

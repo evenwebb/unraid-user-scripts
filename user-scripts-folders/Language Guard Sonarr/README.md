@@ -10,10 +10,15 @@ Set the library and completed-download path mappings for both containers.
 Use `SONARR_MEDIA_PREFIX_2` and `HOST_MEDIA_PREFIX_2` for a second library.
 Set both to the same path if Sonarr sees the library at its Unraid host path.
 Files outside the configured mappings are logged and skipped.
+Set `TARGET_EPISODE_ID` in a manual test copy to check one Sonarr episode.
+Both discovery and pending job processing are restricted to that episode.
+Leave this setting blank in the scheduled copy.
 Create a dedicated NZBGet category and ensure it is outside all Sonarr
 download-client categories and category filters. Both Sonarr and the Unraid
-host must see the completed staging files. Set a quarantine directory outside
-all Plex and Sonarr libraries on the same filesystem as the original file.
+host must see the completed staging files. The default `FILE_POLICY="keep"`
+leaves the original in place until Sonarr imports a verified replacement.
+If you opt into quarantine, set a quarantine directory outside all Plex
+and Sonarr libraries on the same filesystem as the original file.
 
 After reviewing the dry run, set `DRY_RUN="0"` and schedule the script. If
 updating through the repo's config-merging updater, check the installed
