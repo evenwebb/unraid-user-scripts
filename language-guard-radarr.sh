@@ -136,20 +136,20 @@ def audio(path, accepted):
     return ("mismatch" if tags and not any(tag in unknown for tag in tags) else "unknown"), []
 
 
-def alert(job, reason):
+def alert(job, reason, *, notify_user=True):
     print(f"Movie {job['movie']}: {reason}", flush=True)
     notify = Path("/usr/local/emhttp/webGui/scripts/notify")
-    if not dry and notify.is_file():
+    if notify_user and not dry and notify.is_file():
         subprocess.run([str(notify), "-e", "Radarr Language Guard", "-s",
                         "Replacement needs review", "-d",
                         f"Movie {job['movie']}: {reason}", "-i", "warning"],
                        check=False, timeout=15)
 
 
-def review(job, reason):
+def review(job, reason, *, notify_user=True):
     job["status"] = "review"
     save()
-    alert(job, reason)
+    alert(job, reason, notify_user=notify_user)
 
 
 def quarantine(job):
@@ -250,7 +250,7 @@ def import_verified(job, download):
         return
     language, verified = audio(path, job["languages"])
     if language == "unknown":
-        review(job, "Staged audio has no reliable language tag")
+        review(job, "Staged audio has no reliable language tag", notify_user=False)
         return
     if language != "acceptable":
         job.update(status="waiting", nzbid=None)
@@ -350,6 +350,7 @@ def run():
         downloads = []
         if not dry:
             downloads = nzbget("listgroups") + nzbget("history")
+        unknown_language_count = 0
         for movie in discover():
             movie_id = movie["id"]
             file_id = current_file(movie)
@@ -373,7 +374,7 @@ def run():
             if language == "acceptable":
                 continue
             if language == "unknown" or not original_name or original_name in unknown:
-                print(f"Movie {movie_id}: audio or original language needs review")
+                unknown_language_count += 1
                 continue
             print(f"{'DRY RUN: would ' if dry else ''}{cfg['FILE_POLICY']} wrong-language file {file_id} and search for movie {movie_id}")
             if dry:
@@ -387,6 +388,8 @@ def run():
                                   "status": "quarantine_pending", "attempts": [release_key(original_title)]}
             save()
 
+        if unknown_language_count:
+            print(f"Skipped {unknown_language_count} movies with inconclusive audio or original language")
         if dry:
             print("DRY RUN: no media changes or download submissions")
             return

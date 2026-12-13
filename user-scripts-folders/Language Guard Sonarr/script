@@ -137,20 +137,20 @@ def audio(path):
     return "non-english" if tags and not any(tag in unknown for tag in tags) else "unknown"
 
 
-def alert(job, reason):
+def alert(job, reason, *, notify_user=True):
     print(f"Episode {job['episode']}: {reason}", flush=True)
     notify = Path("/usr/local/emhttp/webGui/scripts/notify")
-    if not dry and notify.is_file():
+    if notify_user and not dry and notify.is_file():
         subprocess.run([str(notify), "-e", "Sonarr Language Guard", "-s",
                         "Replacement needs review", "-d",
                         f"Episode {job['episode']}: {reason}", "-i", "warning"],
                        check=False, timeout=15)
 
 
-def review(job, reason):
+def review(job, reason, *, notify_user=True):
     job["status"] = "review"
     save()
-    alert(job, reason)
+    alert(job, reason, notify_user=notify_user)
 
 
 def quarantine(job):
@@ -257,7 +257,7 @@ def import_verified(job, download):
         return
     language = audio(path)
     if language == "unknown":
-        review(job, "Staged audio has no reliable language tag")
+        review(job, "Staged audio has no reliable language tag", notify_user=False)
         return
     if language != "english":
         job.update(status="waiting", nzbid=None)
@@ -379,6 +379,7 @@ def run():
         downloads = []
         if not dry:
             downloads = nzbget("listgroups") + nzbget("history")
+        unknown_language_count = 0
         for ep in (() if cfg["SCAN_MODE"] == "resume" else discover()):
             file_id = ep.get("episodeFileId")
             if not ep["monitored"] or not file_id or str(file_id) in jobs:
@@ -394,7 +395,7 @@ def run():
                 alert({"episode": ep["id"]}, "Could not probe library audio")
                 continue
             if language == "unknown":
-                alert({"episode": ep["id"]}, "Library audio language is unknown")
+                unknown_language_count += 1
                 continue
             if language != "non-english":
                 continue
@@ -413,6 +414,8 @@ def run():
                                   "original": str(path), "quarantine": target,
                                   "status": "quarantine_pending", "attempts": [release_key(original_title)]}
             save()
+        if unknown_language_count:
+            print(f"Skipped {unknown_language_count} episode files with unknown audio language")
         if dry:
             print("DRY RUN: no media changes or download submissions")
             return
