@@ -10,6 +10,9 @@ Set the library and completed-download path mappings for both containers.
 Use `SONARR_MEDIA_PREFIX_2` and `HOST_MEDIA_PREFIX_2` for a second library.
 Set both to the same path if Sonarr sees the library at its Unraid host path.
 Files outside the configured mappings are logged and skipped.
+Set `ALLOW_MULTI_RELEASES="1"` to consider eligible releases marked MULTi.
+It defaults to `0`. The guard still checks for an English audio track in
+the staged file before requesting an import, and honors Sonarr's rejections.
 Set `TARGET_EPISODE_ID` in a manual test copy to check one Sonarr episode.
 Both discovery and pending job processing are restricted to that episode.
 Leave this setting blank in the scheduled copy.

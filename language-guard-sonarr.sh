@@ -11,6 +11,7 @@ NZBGET_URL=""
 NZBGET_USERNAME=""
 NZBGET_PASSWORD=""
 DRY_RUN="1" # 1 = preview only; 0 = allow downloads and imports
+ALLOW_MULTI_RELEASES="0" # 0 = skip MULTi titles; 1 = stage eligible MULTi titles for audio verification
 TARGET_EPISODE_ID="" # Optional Sonarr episode ID for a single-episode run
 # keep: Leave the current file in the library until a verified replacement is imported.
 # quarantine: Move it out of the library first; requires a same-filesystem QUARANTINE_DIR.
@@ -34,6 +35,7 @@ STAGING_CATEGORY="language-staging"
 
 export SONARR_URL SONARR_API_KEY NZBGET_URL NZBGET_USERNAME NZBGET_PASSWORD
 export DRY_RUN FILE_POLICY SCAN_MODE LOOKBACK_DAYS MAX_ATTEMPTS MAX_DOWNLOADS_PER_RUN
+export ALLOW_MULTI_RELEASES
 export TARGET_EPISODE_ID
 export RETRY_MINUTES STATE_DIR QUARANTINE_DIR SONARR_MEDIA_PREFIX HOST_MEDIA_PREFIX
 export SONARR_MEDIA_PREFIX_2 HOST_MEDIA_PREFIX_2
@@ -205,7 +207,8 @@ def queue(job):
         title = release["title"]
         key = release_key(title)
         if (release.get("protocol") != "usenet" or release.get("rejections")
-                or re.search(r"\bmulti\b", title, re.I) or key in job["attempts"]
+                or (cfg["ALLOW_MULTI_RELEASES"] == "0" and re.search(r"\bmulti\b", title, re.I))
+                or key in job["attempts"]
                 or not any(lang["name"].lower() in english for lang in release.get("languages", []))):
             continue
         job["attempts"].append(key)
@@ -350,6 +353,8 @@ def advance(job, downloads, budget):
 
 
 def run():
+    if cfg["ALLOW_MULTI_RELEASES"] not in ("0", "1"):
+        raise ValueError("ALLOW_MULTI_RELEASES must be 0 or 1")
     if target_episode and (not target_episode.isascii() or not target_episode.isdecimal() or int(target_episode) < 1):
         raise ValueError("TARGET_EPISODE_ID must be a positive Sonarr episode ID")
     required = ["SONARR_URL", "SONARR_API_KEY", "SONARR_MEDIA_PREFIX", "HOST_MEDIA_PREFIX"]
