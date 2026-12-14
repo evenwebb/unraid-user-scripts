@@ -12,6 +12,7 @@ NZBGET_USERNAME=""
 NZBGET_PASSWORD=""
 DRY_RUN="1" # 1 = preview only; 0 = allow downloads and imports
 ALLOW_MULTI_RELEASES="0" # 0 = skip MULTi titles; 1 = stage eligible MULTi titles for audio verification
+ALLOW_EXISTING_QUALITY_OVERRIDE="0" # 1 = allow the existing-file quality rejection for TARGET_EPISODE_ID in keep mode
 TARGET_EPISODE_ID="" # Optional Sonarr episode ID for a single-episode run
 # keep: Leave the current file in the library until a verified replacement is imported.
 # quarantine: Move it out of the library first; requires a same-filesystem QUARANTINE_DIR.
@@ -36,6 +37,7 @@ STAGING_CATEGORY="language-staging"
 export SONARR_URL SONARR_API_KEY NZBGET_URL NZBGET_USERNAME NZBGET_PASSWORD
 export DRY_RUN FILE_POLICY SCAN_MODE LOOKBACK_DAYS MAX_ATTEMPTS MAX_DOWNLOADS_PER_RUN
 export ALLOW_MULTI_RELEASES
+export ALLOW_EXISTING_QUALITY_OVERRIDE
 export TARGET_EPISODE_ID
 export RETRY_MINUTES STATE_DIR QUARANTINE_DIR SONARR_MEDIA_PREFIX HOST_MEDIA_PREFIX
 export SONARR_MEDIA_PREFIX_2 HOST_MEDIA_PREFIX_2
@@ -202,15 +204,30 @@ def release_key(title):
     return re.sub(r"[^a-z0-9]+", "", title.lower())
 
 
+def existing_quality_override(job, rejections):
+    return (
+        cfg["ALLOW_EXISTING_QUALITY_OVERRIDE"] == "1"
+        and cfg["FILE_POLICY"] == "keep"
+        and str(job["episode"]) == target_episode
+        and len(rejections) == 1
+        and isinstance(rejections[0], str)
+        and rejections[0].startswith("Existing file on disk is of equal or higher preference:")
+    )
+
+
 def queue(job):
     for release in sonarr(f"release?episodeId={job['episode']}"):
         title = release["title"]
         key = release_key(title)
-        if (release.get("protocol") != "usenet" or release.get("rejections")
+        rejections = release.get("rejections") or []
+        override = existing_quality_override(job, rejections)
+        if (release.get("protocol") != "usenet" or (rejections and not override)
                 or (cfg["ALLOW_MULTI_RELEASES"] == "0" and re.search(r"\bmulti\b", title, re.I))
                 or key in job["attempts"]
                 or not any(lang["name"].lower() in english for lang in release.get("languages", []))):
             continue
+        if override:
+            print(f"Episode {job['episode']}: staging candidate with existing-file quality override")
         job["attempts"].append(key)
         job["retry_after"] = time.time() + int(cfg["RETRY_MINUTES"]) * 60
         job["download_key"] = f"language-guard-{job['episode']}-{len(job['attempts'])}"
@@ -357,6 +374,10 @@ def run():
         raise ValueError("ALLOW_MULTI_RELEASES must be 0 or 1")
     if target_episode and (not target_episode.isascii() or not target_episode.isdecimal() or int(target_episode) < 1):
         raise ValueError("TARGET_EPISODE_ID must be a positive Sonarr episode ID")
+    if cfg["ALLOW_EXISTING_QUALITY_OVERRIDE"] not in ("0", "1"):
+        raise ValueError("ALLOW_EXISTING_QUALITY_OVERRIDE must be 0 or 1")
+    if cfg["ALLOW_EXISTING_QUALITY_OVERRIDE"] == "1" and (not target_episode or cfg["FILE_POLICY"] != "keep"):
+        raise ValueError("The existing-file quality override requires TARGET_EPISODE_ID and FILE_POLICY=keep")
     required = ["SONARR_URL", "SONARR_API_KEY", "SONARR_MEDIA_PREFIX", "HOST_MEDIA_PREFIX"]
     if not dry:
         required += ["NZBGET_URL", "NZBGET_USERNAME", "NZBGET_PASSWORD", "NZBGET_STAGING_PREFIX",

@@ -16,6 +16,11 @@ the staged file before requesting an import, and honors Sonarr's rejections.
 Set `TARGET_EPISODE_ID` in a manual test copy to check one Sonarr episode.
 Both discovery and pending job processing are restricted to that episode.
 Leave this setting blank in the scheduled copy.
+For a targeted live run, `ALLOW_EXISTING_QUALITY_OVERRIDE="1"` in
+`FILE_POLICY="keep"` mode allows staging when the only rejection is that
+the existing file has equal or higher quality preference. It defaults to
+`0`. Other search rejections, the manual import preview, and the staged
+English audio check still apply.
 Create a dedicated NZBGet category and ensure it is outside all Sonarr
 download-client categories and category filters. Both Sonarr and the Unraid
 host must see the completed staging files. The default `FILE_POLICY="keep"`
