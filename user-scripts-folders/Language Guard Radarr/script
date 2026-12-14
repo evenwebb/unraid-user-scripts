@@ -61,6 +61,7 @@ import shutil
 import subprocess
 import time
 import tempfile
+import unicodedata
 from collections import Counter
 from datetime import datetime
 from pathlib import Path
@@ -476,10 +477,24 @@ def quality_only(rejections, prefixes):
             and rejections[0].startswith(prefixes))
 
 
+def movie_title_key(title):
+    return "".join(char for char in unicodedata.normalize("NFKD", title.casefold()) if char.isalnum())
+
+
+def release_matches_movie(release, movie):
+    if release.get("mappedMovieId") != movie["id"]:
+        return False
+    titles = [movie.get("title"), movie.get("originalTitle")]
+    titles.extend(item.get("title") for item in movie.get("alternateTitles") or [])
+    known = {movie_title_key(title) for title in titles if title}
+    return any(movie_title_key(title) in known for title in release.get("movieTitles") or [] if title)
+
+
 def queue(job):
     accepted_names = {lang["name"].lower() for lang in job["languages"]}
     auto_allowed = None
     try:
+        movie = radarr(f"movie/{job['movie']}")
         releases = radarr(f"release?movieId={job['movie']}")
     except OSError as error:
         detail = f"HTTP {error.code}" if isinstance(error, HTTPError) else type(error).__name__
@@ -491,7 +506,7 @@ def queue(job):
     for release in releases:
         title = release["title"]
         key = release_key(title)
-        if (release.get("protocol") != "usenet"
+        if (release.get("protocol") != "usenet" or not release_matches_movie(release, movie)
                 or (cfg["ALLOW_MULTI_RELEASES"] == "0" and re.search(r"\bmulti\b", title, re.I))
                 or key in job["attempts"]
                 or not accepted_names.intersection(lang["name"].lower() for lang in release.get("languages", []))):
@@ -554,7 +569,7 @@ def import_verified(job, download):
         return
     item = matches[0]
     path = mapped(item["path"], str(container), str(host))
-    if not path.resolve().is_relative_to(host.resolve()) or not path.is_file():
+    if path is None or not path.resolve().is_relative_to(host.resolve()) or not path.is_file():
         review(job, "Staged media path is unavailable or outside staging")
         return
     try:
