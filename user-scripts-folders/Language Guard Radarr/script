@@ -61,6 +61,7 @@ import shutil
 import subprocess
 import time
 import tempfile
+from collections import Counter
 from datetime import datetime
 from pathlib import Path
 from urllib.error import HTTPError
@@ -85,6 +86,7 @@ language_aliases = {
     "vietnamese": "vi vie", "filipino": "fil tl tgl",
     "yoruba": "yo yor", "latin": "la lat", "aramaic": "arc",
     "mayan": "myn may yua", "catalan": "ca cat", "lithuanian": "lt lit",
+    "irish": "ga gle", "scottish gaelic": "gd gla", "welsh": "cy cym wel",
 }
 
 
@@ -105,6 +107,7 @@ language_cache_dir = state_dir / "tmdb-original-language"
 resolved_languages = {}
 language_overrides = {}
 radarr_languages = None
+english = {"id": 1, "name": "English"}
 
 
 
@@ -171,7 +174,7 @@ def lookup_original_language(tmdb_id):
 def accepted_languages(movie):
     global radarr_languages
     tmdb_id = str(movie.get("tmdbId", ""))
-    accepted = [{"id": 1, "name": "English"}]
+    accepted = [english]
     if not re.fullmatch(r"[1-9][0-9]*", tmdb_id):
         return accepted, False
     if tmdb_id in resolved_languages:
@@ -249,19 +252,41 @@ def mapped_media(path):
     return None
 
 
-def audio(path, accepted):
+def probe_audio_tags(path):
     result = subprocess.run(
         ["ffprobe", "-v", "error", "-select_streams", "a", "-show_entries",
-         "stream=index:stream_tags=language", "-of", "json", str(path)],
+         "stream=index:stream_tags=language,title:stream_disposition=comment,visual_impaired,descriptions",
+         "-of", "json", str(path)],
         check=True, capture_output=True, timeout=60,
     )
-    tags = [track.get("tags", {}).get("language", "").lower()
-            for track in json.loads(result.stdout)["streams"]]
+    tags = set()
+    for track in json.loads(result.stdout).get("streams", []):
+        disposition = track.get("disposition", {})
+        metadata = track.get("tags", {})
+        title = metadata.get("title", "").casefold()
+        if (any(disposition.get(flag) for flag in ("comment", "visual_impaired", "descriptions"))
+                or re.search(r"\b(?:commentary|audio descriptions?|descriptive audio)\b", title)):
+            continue
+        tag = re.split(r"[-_]", metadata.get("language", "").strip().lower(), maxsplit=1)[0]
+        if re.fullmatch(r"[a-z]{2,3}", tag) and not ("qaa" <= tag <= "qtz"):
+            tags.add(tag)
+        elif tag in language_aliases:
+            tags.add(tag)
+        else:
+            tags.add("")
+    return tags
+
+
+def classify_audio(tags, accepted):
     matched = [language for language in accepted
                if language_tags(language["name"]).intersection(tags)]
     if matched:
         return "acceptable", matched
     return ("mismatch" if tags and not any(tag in unknown for tag in tags) else "unknown"), []
+
+
+def audio(path, accepted):
+    return classify_audio(probe_audio_tags(path), accepted)
 
 
 def alert(job, reason, *, notify_user=True):
@@ -602,11 +627,24 @@ def import_verified(job, download):
 
 def advance(job, downloads, budget, globally_paused=False):
     status = job["status"]
-    completed_download = status == "downloading" and any(
-        entry["NZBID"] == job["nzbid"] and entry["Status"].startswith("SUCCESS/") for entry in downloads
-    )
+    if status == "submitting":
+        matches = [entry for entry in downloads if entry.get("DupeKey") == job.get("download_key")]
+        if len(matches) != 1:
+            review(job, "Could not reconcile the prior NZBGet submission")
+            return 0
+        job.update(status="downloading", nzbid=matches[0]["NZBID"])
+        save()
+        status = "downloading"
+    entry = None
+    if status == "downloading":
+        entry = next((item for item in downloads if item["NZBID"] == job["nzbid"]), None)
+    completed_download = entry is not None and entry["Status"].startswith("SUCCESS/")
     if status in ("quarantine_pending", "waiting") or completed_download:
         movie = radarr(f"movie/{job['movie']}")
+        file_id = current_file(movie)
+        if file_id != job["file"] and (file_id or not job.get("quarantine")):
+            review(job, "Original library file changed before replacement", notify_user=False)
+            return 0
         accepted, complete = accepted_languages(movie)
         if not complete:
             print(f"Movie {job['movie']}: waiting for conclusive original-language metadata")
@@ -614,7 +652,10 @@ def advance(job, downloads, budget, globally_paused=False):
         original_path = Path(job["quarantine"] or job["original"])
         if not original_path.is_file() and job["quarantine"]:
             original_path = Path(job["original"])
-        if original_path.is_file() and audio(original_path, accepted)[0] != "mismatch":
+        if not original_path.is_file():
+            review(job, "Original audio cannot be verified because the file is missing", notify_user=False)
+            return 0
+        if audio(original_path, accepted)[0] != "mismatch":
             review(job, "Original audio is acceptable or inconclusive under the current language policy",
                    notify_user=False)
             return 0
@@ -626,16 +667,7 @@ def advance(job, downloads, budget, globally_paused=False):
         status = "waiting"
     if status in ("review", "done"):
         return 0
-    if status == "submitting":
-        matches = [entry for entry in downloads if entry.get("DupeKey") == job.get("download_key")]
-        if len(matches) != 1:
-            review(job, "Could not reconcile the prior NZBGet submission")
-            return 0
-        job.update(status="downloading", nzbid=matches[0]["NZBID"])
-        save()
-        status = "downloading"
     if status == "downloading":
-        entry = next((entry for entry in downloads if entry["NZBID"] == job["nzbid"]), None)
         if entry is None:
             review(job, "Staged NZBGet job is missing")
         elif entry["Status"].startswith("SUCCESS/"):
@@ -729,28 +761,42 @@ def run():
             status = nzbget("status")
             globally_paused = bool(status.get("DownloadPaused") or status.get("Download2Paused"))
             downloads = nzbget("listgroups") + nzbget("history")
-        unknown_language_count = 0
+        outcomes = Counter()
         for movie in (() if cfg["SCAN_MODE"] == "resume" else discover()):
             movie_id = movie["id"]
             file_id = current_file(movie)
             if not movie["monitored"] or not file_id or str(file_id) in jobs:
+                outcomes["skipped"] += 1
                 continue
-            accepted, complete = accepted_languages(movie)
-            file = radarr(f"moviefile/{file_id}")
+            file = movie.get("movieFile") or {}
+            if file.get("id") != file_id or not file.get("path"):
+                file = radarr(f"moviefile/{file_id}")
             path = mapped_media(file["path"])
             if path is None:
+                outcomes["unmapped"] += 1
                 print(f"Movie {movie_id}: skipping unmapped library path {file['path']}")
                 continue
             try:
-                language, _ = audio(path, accepted)
-            except (OSError, subprocess.SubprocessError):
+                tags = probe_audio_tags(path)
+            except (OSError, ValueError, subprocess.SubprocessError):
+                outcomes["probe_failed"] += 1
                 alert({"movie": movie_id}, "Could not probe library audio")
                 continue
+            if classify_audio(tags, [english])[0] == "acceptable":
+                outcomes["acceptable"] += 1
+                continue
+            if not tags.difference(unknown):
+                outcomes["inconclusive"] += 1
+                continue
+            accepted, complete = accepted_languages(movie)
+            language, _ = classify_audio(tags, accepted)
             if language == "acceptable":
+                outcomes["acceptable"] += 1
                 continue
             if language == "unknown" or not complete:
-                unknown_language_count += 1
+                outcomes["inconclusive"] += 1
                 continue
+            outcomes["mismatch"] += 1
             print(f"{'DRY RUN: would ' if dry else ''}{cfg['FILE_POLICY']} wrong-language file {file_id} and search for movie {movie_id}")
             if dry:
                 continue
@@ -763,8 +809,11 @@ def run():
                                   "status": "quarantine_pending", "attempts": [release_key(original_title)]}
             save()
 
-        if unknown_language_count:
-            print(f"Skipped {unknown_language_count} movies with inconclusive audio or original language")
+        if cfg["SCAN_MODE"] != "resume":
+            print(f"Scan summary: {sum(outcomes.values())} entries, {outcomes['acceptable']} acceptable, "
+                  f"{outcomes['mismatch']} wrong-language tags, {outcomes['inconclusive']} inconclusive, "
+                  f"{outcomes['unmapped']} unmapped, {outcomes['probe_failed']} probe failures, "
+                  f"{outcomes['skipped']} skipped (unmonitored, no file or already tracked)")
         if dry:
             print("DRY RUN: no media changes or download submissions")
             return
