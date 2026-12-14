@@ -26,6 +26,8 @@ RETRY_MINUTES="60" # Minimum wait before another replacement search
 STALL_MINUTES="60" # Pause and retry after this long without download progress; 0 disables
 FFMPEG_BIN="ffmpeg" # Host command used to decode staged audio and video before import
 DECODE_TIMEOUT_MINUTES="30" # Maximum time for a full staged decode
+TMDB_LANGUAGE_CACHE_DAYS="30" # Refresh successful metadata after this long
+ORIGINAL_LANGUAGE_OVERRIDES="" # Optional TMDb ID=audio code(s), e.g. 1579=may;615=lat,arc,he
 STATE_DIR="/mnt/user/appdata/radarr-language-guard"
 RECOVERY_DIR="" # Blank = STATE_DIR/recovery; keep outside library paths
 QUARANTINE_DIR="" # Outside every Plex and Radarr library, on the same filesystem
@@ -46,6 +48,7 @@ export NZBGET_STAGING_PREFIX HOST_STAGING_PREFIX RADARR_STAGING_PREFIX STAGING_C
 export STALL_MINUTES FFMPEG_BIN DECODE_TIMEOUT_MINUTES RECOVERY_DIR
 export ALLOW_MULTI_RELEASES ALLOW_EXISTING_QUALITY_OVERRIDE AUTO_EXISTING_QUALITY_OVERRIDE TARGET_MOVIE_ID
 export RADARR_MEDIA_PREFIX_2 HOST_MEDIA_PREFIX_2
+export TMDB_LANGUAGE_CACHE_DAYS ORIGINAL_LANGUAGE_OVERRIDES
 umask 077
 exec python3 - <<'PYTHON'
 import base64
@@ -80,6 +83,8 @@ language_aliases = {
     "hebrew": "he heb", "tamil": "ta tam", "telugu": "te tel",
     "malayalam": "ml mal", "bengali": "bn ben", "indonesian": "id ind",
     "vietnamese": "vi vie", "filipino": "fil tl tgl",
+    "yoruba": "yo yor", "latin": "la lat", "aramaic": "arc",
+    "mayan": "myn may yua", "catalan": "ca cat", "lithuanian": "lt lit",
 }
 
 
@@ -96,6 +101,11 @@ state_file = state_dir / "radarr-jobs.json"
 recovery_dir = Path(cfg["RECOVERY_DIR"]) if cfg["RECOVERY_DIR"] else state_dir / "recovery"
 jobs = {}
 exhausted_jobs = []
+language_cache_dir = state_dir / "tmdb-original-language"
+resolved_languages = {}
+language_overrides = {}
+radarr_languages = None
+
 
 
 def request(url, headers, payload=None):
@@ -109,6 +119,84 @@ def request(url, headers, payload=None):
 def radarr(endpoint, payload=None):
     return request(cfg["RADARR_URL"].rstrip("/") + "/api/v3/" + endpoint,
                    {"X-Api-Key": cfg["RADARR_API_KEY"]}, payload)
+
+
+def load_language_config():
+    if int(cfg["TMDB_LANGUAGE_CACHE_DAYS"]) < 1:
+        raise ValueError("TMDB_LANGUAGE_CACHE_DAYS must be positive")
+    for entry in cfg["ORIGINAL_LANGUAGE_OVERRIDES"].lower().split(";"):
+        if not entry.strip():
+            continue
+        match = re.fullmatch(r"([1-9][0-9]*)=([a-z]{2,3}(?:,[a-z]{2,3})*)", entry.strip())
+        if not match:
+            raise ValueError("Use TMDb ID=language code(s) for ORIGINAL_LANGUAGE_OVERRIDES")
+        key, codes = match.groups()
+        languages = codes.split(",")
+        if key in language_overrides or any(code in unknown for code in languages):
+            raise ValueError("Duplicate TMDb ID or unknown audio code in ORIGINAL_LANGUAGE_OVERRIDES")
+        language_overrides[key] = languages
+
+
+def lookup_original_language(tmdb_id):
+    cache_path = language_cache_dir / (tmdb_id + ".json")
+    cached_code = None
+    try:
+        cached = json.loads(cache_path.read_text())
+        code = cached["code"]
+        if re.fullmatch(r"[a-z]{2,3}", code) and code not in unknown:
+            if 0 <= time.time() - cached["fetched"] < int(cfg["TMDB_LANGUAGE_CACHE_DAYS"]) * 86400:
+                return code
+            cached_code = code
+    except (OSError, ValueError, KeyError, TypeError):
+        pass
+    try:
+        # Servarr exposes TMDb-backed metadata without requiring a separate API key.
+        url = f"https://api.radarr.video/v1/movie/{tmdb_id}"
+        with urlopen(Request(url, headers={"Accept": "application/json"}), timeout=8) as response:
+            metadata = json.load(response)
+        code = metadata["OriginalLanguage"].lower()
+        if (str(metadata["TmdbId"]) != tmdb_id
+                or not re.fullmatch(r"[a-z]{2,3}", code) or code in unknown):
+            return None
+    except (OSError, ValueError, KeyError, TypeError, AttributeError):
+        return cached_code
+    if not dry:
+        language_cache_dir.mkdir(exist_ok=True)
+        temporary = cache_path.with_suffix(".tmp")
+        temporary.write_text(json.dumps({"code": code, "fetched": time.time()}))
+        temporary.replace(cache_path)
+    return code
+
+
+def accepted_languages(movie):
+    global radarr_languages
+    tmdb_id = str(movie.get("tmdbId", ""))
+    accepted = [{"id": 1, "name": "English"}]
+    if not re.fullmatch(r"[1-9][0-9]*", tmdb_id):
+        return accepted, False
+    if tmdb_id in resolved_languages:
+        return resolved_languages[tmdb_id]
+    manual_codes = language_overrides.get(tmdb_id)
+    codes = manual_codes or [lookup_original_language(tmdb_id)]
+    complete = True
+    for code in codes:
+        if code is None:
+            complete = False
+            continue
+        name = next((name for name, tags in language_aliases.items() if code in tags.split()), code)
+        if name == "english":
+            continue
+        if radarr_languages is None:
+            radarr_languages = {item["name"].lower(): item["id"]
+                                for item in radarr("language") if item["id"] > 0}
+        accepted.append({"id": radarr_languages.get(name, 0), "name": name})
+        if name == code and len(code) == 2 and not manual_codes:
+            # An unmapped two-letter code may be stored as a three-letter audio tag.
+            complete = False
+    result = accepted, complete
+    resolved_languages[tmdb_id] = result
+    return result
+
 
 
 def nzbget(method, *params):
@@ -173,9 +261,6 @@ def audio(path, accepted):
                if language_tags(language["name"]).intersection(tags)]
     if matched:
         return "acceptable", matched
-    unsupported_original = any(language["name"].lower() not in language_aliases for language in accepted)
-    if unsupported_original:
-        return "unknown", []
     return ("mismatch" if tags and not any(tag in unknown for tag in tags) else "unknown"), []
 
 
@@ -348,15 +433,15 @@ def automatic_quality_override():
 
 def original_audio_is_mismatch(job):
     movie = radarr(f"movie/{job['movie']}")
-    original = (movie.get("originalLanguage") or {}).get("name", "").lower()
-    if current_file(movie) != job["file"] or not original or original in unknown:
+    accepted, complete = accepted_languages(movie)
+    if current_file(movie) != job["file"] or not complete:
         return False
     media = radarr(f"moviefile/{job['file']}")
     path = mapped_media(media["path"])
     if path is None or not path.is_file():
         return False
     try:
-        return audio(path, job["languages"])[0] == "mismatch"
+        return audio(path, accepted)[0] == "mismatch"
     except (OSError, ValueError, subprocess.SubprocessError):
         return False
 
@@ -505,7 +590,9 @@ def import_verified(job, download):
         review(job, "The original file is missing and no quarantine copy is available")
         return
     file = {key: item[key] for key in ("path", "quality", "releaseGroup") if key in item}
-    file.update(movieId=job["movie"], languages=verified)
+    import_languages = [{"id": item["id"], "name": item["name"].title() if item["id"] else "Unknown"}
+                        for item in verified]
+    file.update(movieId=job["movie"], languages=import_languages)
     job["status"] = "import_submitting"
     save()
     command = radarr("command", {"name": "ManualImport", "files": [file], "importMode": "copy"})
@@ -515,6 +602,23 @@ def import_verified(job, download):
 
 def advance(job, downloads, budget, globally_paused=False):
     status = job["status"]
+    completed_download = status == "downloading" and any(
+        entry["NZBID"] == job["nzbid"] and entry["Status"].startswith("SUCCESS/") for entry in downloads
+    )
+    if status in ("quarantine_pending", "waiting") or completed_download:
+        movie = radarr(f"movie/{job['movie']}")
+        accepted, complete = accepted_languages(movie)
+        if not complete:
+            print(f"Movie {job['movie']}: waiting for conclusive original-language metadata")
+            return 0
+        original_path = Path(job["quarantine"] or job["original"])
+        if not original_path.is_file() and job["quarantine"]:
+            original_path = Path(job["original"])
+        if original_path.is_file() and audio(original_path, accepted)[0] != "mismatch":
+            review(job, "Original audio is acceptable or inconclusive under the current language policy",
+                   notify_user=False)
+            return 0
+        job["languages"] = accepted
     if status == "quarantine_pending":
         quarantine(job)
         job["status"] = "waiting"
@@ -576,6 +680,7 @@ def advance(job, downloads, budget, globally_paused=False):
 
 
 def run():
+    load_language_config()
     if target_movie and (not target_movie.isascii() or not target_movie.isdecimal() or int(target_movie) < 1):
         raise ValueError("TARGET_MOVIE_ID must be a positive Radarr movie ID")
     for flag in ("ALLOW_MULTI_RELEASES", "ALLOW_EXISTING_QUALITY_OVERRIDE", "AUTO_EXISTING_QUALITY_OVERRIDE"):
@@ -630,11 +735,7 @@ def run():
             file_id = current_file(movie)
             if not movie["monitored"] or not file_id or str(file_id) in jobs:
                 continue
-            accepted = [{"id": 1, "name": "English"}]
-            original = movie.get("originalLanguage") or {}
-            original_name = original.get("name", "").lower()
-            if original_name and original_name not in unknown and original.get("id", 0) > 1:
-                accepted.append({"id": original["id"], "name": original["name"]})
+            accepted, complete = accepted_languages(movie)
             file = radarr(f"moviefile/{file_id}")
             path = mapped_media(file["path"])
             if path is None:
@@ -647,7 +748,7 @@ def run():
                 continue
             if language == "acceptable":
                 continue
-            if language == "unknown" or not original_name or original_name in unknown:
+            if language == "unknown" or not complete:
                 unknown_language_count += 1
                 continue
             print(f"{'DRY RUN: would ' if dry else ''}{cfg['FILE_POLICY']} wrong-language file {file_id} and search for movie {movie_id}")
