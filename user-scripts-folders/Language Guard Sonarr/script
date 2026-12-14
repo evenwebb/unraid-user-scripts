@@ -204,11 +204,17 @@ def release_key(title):
     return re.sub(r"[^a-z0-9]+", "", title.lower())
 
 
-def existing_quality_override(job, rejections):
+def quality_override_enabled(job):
     return (
         cfg["ALLOW_EXISTING_QUALITY_OVERRIDE"] == "1"
         and cfg["FILE_POLICY"] == "keep"
         and str(job["episode"]) == target_episode
+    )
+
+
+def existing_quality_override(job, rejections):
+    return (
+        quality_override_enabled(job)
         and len(rejections) == 1
         and isinstance(rejections[0], str)
         and rejections[0].startswith("Existing file on disk is of equal or higher preference:")
@@ -287,12 +293,24 @@ def import_verified(job, download):
         job.update(status="waiting", nzbid=None)
         save()
         return
-    if item.get("rejections"):
+    rejections = item.get("rejections") or []
+    override = (
+        quality_override_enabled(job)
+        and len(rejections) == 1
+        and isinstance(rejections[0], dict)
+        and rejections[0].get("reason", "").startswith(
+            "Not an upgrade for existing episode file(s). Existing quality:"
+        )
+    )
+    if rejections and not override:
         review(job, "Sonarr rejected the verified import")
         return
-    if sonarr(f"episode/{job['episode']}").get("episodeFileId") not in (0, None, job["file"]):
+    current_file_id = sonarr(f"episode/{job['episode']}").get("episodeFileId")
+    if current_file_id not in (0, None, job["file"]) or (override and current_file_id != job["file"]):
         review(job, "Sonarr already has a different file for this episode")
         return
+    if override:
+        print(f"Episode {job['episode']}: importing verified English audio with existing-file quality override")
     file = {key: item[key] for key in ("path", "quality", "releaseGroup") if key in item}
     file.update(seriesId=job["series"], episodeIds=[job["episode"]],
                 languages=[{"id": 1, "name": "English"}])

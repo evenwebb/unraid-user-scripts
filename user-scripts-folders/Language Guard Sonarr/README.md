@@ -19,8 +19,10 @@ Leave this setting blank in the scheduled copy.
 For a targeted live run, `ALLOW_EXISTING_QUALITY_OVERRIDE="1"` in
 `FILE_POLICY="keep"` mode allows staging when the only rejection is that
 the existing file has equal or higher quality preference. It defaults to
-`0`. Other search rejections, the manual import preview, and the staged
-English audio check still apply.
+`0`. If the manual import preview reports only that the staged file is
+not a quality upgrade, the same setting permits import after the staged
+English audio check and only while the original file is still registered.
+All other rejections still apply.
 Create a dedicated NZBGet category and ensure it is outside all Sonarr
 download-client categories and category filters. Both Sonarr and the Unraid
 host must see the completed staging files. The default `FILE_POLICY="keep"`
