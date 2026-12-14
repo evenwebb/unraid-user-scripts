@@ -41,6 +41,9 @@ jobs:
       - name: Path Guard integration test
         run: python3 .github/scripts/test_path_guard.py
 
+      - name: Sonarr Language Guard failure tests
+        run: python3 .github/scripts/test_sonarr_language_guard.py
+
       - name: Regenerate User Scripts folders (check only)
         run: python3 .github/scripts/generate_folders.py
 

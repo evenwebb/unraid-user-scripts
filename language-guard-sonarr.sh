@@ -23,7 +23,11 @@ LOOKBACK_DAYS="7" # Days of import history to check in recent mode
 MAX_ATTEMPTS="3" # Limit on distinct replacement candidates per file
 MAX_DOWNLOADS_PER_RUN="3" # Limit on new staging jobs per run
 RETRY_MINUTES="60" # Minimum wait before another replacement search
+STALL_MINUTES="60" # Pause and retry after this long without download progress; 0 disables
+FFMPEG_BIN="ffmpeg" # Host command used to decode staged audio and video before import
+DECODE_TIMEOUT_MINUTES="30" # Maximum time for a full staged decode
 STATE_DIR="/mnt/user/appdata/sonarr-language-guard"
+RECOVERY_DIR="" # Blank = STATE_DIR/recovery; keep outside library paths
 QUARANTINE_DIR="" # Outside every Plex and Sonarr library, on the same filesystem
 SONARR_MEDIA_PREFIX="" # Container path for the library
 HOST_MEDIA_PREFIX="" # Corresponding Unraid path
@@ -41,17 +45,21 @@ export ALLOW_MULTI_RELEASES
 export ALLOW_EXISTING_QUALITY_OVERRIDE AUTO_EXISTING_QUALITY_OVERRIDE
 export TARGET_EPISODE_ID
 export RETRY_MINUTES STATE_DIR QUARANTINE_DIR SONARR_MEDIA_PREFIX HOST_MEDIA_PREFIX
+export STALL_MINUTES FFMPEG_BIN DECODE_TIMEOUT_MINUTES RECOVERY_DIR
 export SONARR_MEDIA_PREFIX_2 HOST_MEDIA_PREFIX_2
 export NZBGET_STAGING_PREFIX HOST_STAGING_PREFIX SONARR_STAGING_PREFIX STAGING_CATEGORY
 umask 077
 exec python3 -u - <<'PYTHON'
 import base64
 import fcntl
+import hashlib
 import json
 import os
 import re
+import shutil
 import subprocess
 import time
+import tempfile
 from datetime import datetime
 from pathlib import Path
 from urllib.error import HTTPError
@@ -64,6 +72,7 @@ english = {"en", "eng", "english"}
 unknown = {"", "und", "unk", "unknown", "zxx", "mul", "mis"}
 state_dir = Path(cfg["STATE_DIR"])
 state_file = state_dir / "jobs.json"
+recovery_dir = Path(cfg["RECOVERY_DIR"]) if cfg["RECOVERY_DIR"] else state_dir / "recovery"
 jobs = {}
 exhausted_jobs = []
 
@@ -156,8 +165,108 @@ def alert(job, reason, *, notify_user=True):
 
 def review(job, reason, *, notify_user=True):
     job["status"] = "review"
+    job["review_reason"] = reason
+    record_failure(job, "review", reason)
     save()
     alert(job, reason, notify_user=notify_user)
+
+
+def record_failure(job, code, detail):
+    history = job.setdefault("failures", [])
+    history.append({"code": code, "detail": detail, "time": int(time.time()),
+                    "nzbid": job.get("nzbid"), "release": job.get("candidate_title")})
+    del history[:-30]
+
+
+def retry_candidate(job, code, detail):
+    record_failure(job, code, detail)
+    job.update(status="waiting", nzbid=None,
+               retry_after=time.time() + int(cfg["RETRY_MINUTES"]) * 60)
+    job.pop("download_progress", None)
+    save()
+    print(f"Episode {job['episode']}: {detail}; will consider another release")
+
+
+def decode_candidate(path):
+    probe = subprocess.run(
+        ["ffprobe", "-v", "error", "-show_entries", "format=duration",
+         "-of", "default=noprint_wrappers=1:nokey=1", str(path)],
+        check=True, capture_output=True, text=True, timeout=30,
+    )
+    duration = float(probe.stdout.strip())
+    if not 0 < duration < float("inf"):
+        raise ValueError("Unknown staged duration")
+    decoded = subprocess.run(
+        [cfg["FFMPEG_BIN"], "-nostdin", "-v", "error", "-xerror", "-err_detect", "explode",
+         "-i", str(path), "-map", "0:v:0", "-map", "0:a", "-nostats",
+         "-progress", "pipe:1", "-f", "null", "-"],
+        check=True, capture_output=True, text=True,
+        timeout=int(cfg["DECODE_TIMEOUT_MINUTES"]) * 60,
+    )
+    position = max((int(t) for t in re.findall(r"^out_time_us=(\d+)$", decoded.stdout, re.M)), default=0)
+    if decoded.stderr.strip() or position / 1_000_000 < duration - min(2, duration * 0.05):
+        raise ValueError("Staged decode reported errors or ended early")
+
+
+def digest(path):
+    checksum = hashlib.sha256()
+    with path.open("rb") as handle:
+        for block in iter(lambda: handle.read(1024 * 1024), b""):
+            checksum.update(block)
+    return checksum.hexdigest()
+
+
+def protect_original(job, current_file_id):
+    if current_file_id != job["file"]:
+        return
+    current = sonarr(f"episodefile/{current_file_id}")
+    original = mapped_media(current["path"])
+    if original is None or not original.is_file() or original.is_symlink():
+        raise RuntimeError("Original file is unavailable for recovery copy")
+    folder = recovery_dir / str(job["episode"]) / str(current_file_id)
+    folder.mkdir(parents=True, exist_ok=True)
+    target = folder / original.name
+    before = original.stat()
+    signature = lambda st: (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns)
+    if not target.exists():
+        if shutil.disk_usage(folder).free < before.st_size:
+            raise RuntimeError("Insufficient space for recovery copy")
+        with tempfile.NamedTemporaryFile(dir=folder, delete=False) as tmp:
+            temporary = Path(tmp.name)
+        try:
+            shutil.copy2(original, temporary)
+            if digest(temporary) != digest(original) or signature(original.stat()) != signature(before):
+                raise RuntimeError("Recovery copy verification failed")
+            temporary.replace(target)
+        finally:
+            temporary.unlink(missing_ok=True)
+    elif target.is_symlink() or digest(target) != digest(original) or signature(original.stat()) != signature(before):
+        raise RuntimeError("Existing recovery copy does not match original")
+    job["recovery_path"] = str(target)
+    save()
+
+
+def check_stall(job, entry, globally_paused):
+    if (globally_paused or entry["Status"] != "DOWNLOADING"
+            or not int(cfg["STALL_MINUTES"])):
+        if job.pop("download_progress", None) is not None:
+            save()
+        return
+    remaining = entry.get("RemainingSizeLo", entry.get("RemainingSizeMB"))
+    if remaining is None:
+        return
+    if "RemainingSizeHi" in entry and "RemainingSizeLo" in entry:
+        remaining += entry["RemainingSizeHi"] << 32
+    now = time.time()
+    prior = job.get("download_progress")
+    if not prior or prior["remaining"] != remaining or now < prior["since"]:
+        job["download_progress"] = {"remaining": remaining, "since": now}
+        save()
+        return
+    if now - prior["since"] >= int(cfg["STALL_MINUTES"]) * 60:
+        if not nzbget("editqueue", "GroupPause", "", [job["nzbid"]]):
+            raise RuntimeError("NZBGet did not pause stalled job")
+        retry_candidate(job, "download_stalled", "Paused stalled NZBGet download")
 
 
 def quarantine(job):
@@ -240,7 +349,16 @@ def existing_quality_override(rejections):
 
 def queue(job):
     auto_override = None
-    for release in sonarr(f"release?episodeId={job['episode']}"):
+    try:
+        releases = sonarr(f"release?episodeId={job['episode']}")
+    except OSError as error:
+        detail = f"HTTP {error.code}" if isinstance(error, HTTPError) else type(error).__name__
+        record_failure(job, "search_failed", detail)
+        job["retry_after"] = time.time() + int(cfg["RETRY_MINUTES"]) * 60
+        save()
+        print(f"Episode {job['episode']}: Sonarr release search failed ({detail})")
+        return False
+    for release in releases:
         title = release["title"]
         key = release_key(title)
         rejections = release.get("rejections") or []
@@ -262,6 +380,7 @@ def queue(job):
         if override:
             print(f"Episode {job['episode']}: staging candidate with existing-file quality override")
         job["attempts"].append(key)
+        job["candidate_title"] = title
         job["automatic_quality_override_used"] = override and not quality_override_enabled(job)
         job["retry_after"] = time.time() + int(cfg["RETRY_MINUTES"]) * 60
         job["download_key"] = f"language-guard-{job['episode']}-{len(job['attempts'])}"
@@ -273,9 +392,7 @@ def queue(job):
             if len(nzb) > 16 * 1024 * 1024 or b"<nzb" not in nzb[:2048]:
                 raise ValueError("Invalid NZB payload")
         except (OSError, ValueError):
-            job["status"] = "waiting"
-            save()
-            print(f"Episode {job['episode']}: candidate NZB unavailable")
+            retry_candidate(job, "nzb_unavailable", "Candidate NZB unavailable")
             return False
         job_id = nzbget("append", title + ".nzb", base64.b64encode(nzb).decode(),
                         cfg["STAGING_CATEGORY"], 0, False, False, job["download_key"],
@@ -287,6 +404,7 @@ def queue(job):
         print(f"Episode {job['episode']}: staged NZBGet job {job_id}")
         return True
     job["search_misses"] = job.get("search_misses", 0) + 1
+    record_failure(job, "no_eligible_release", "No untried release passed the search filters")
     job["retry_after"] = time.time() + int(cfg["RETRY_MINUTES"]) * 60
     save()
     return False
@@ -311,15 +429,14 @@ def import_verified(job, download):
     if not path.resolve().is_relative_to(host.resolve()) or not path.is_file():
         review(job, "Staged media path is unavailable or outside staging")
         return
-    language = audio(path)
-    if language == "unknown":
-        print(f"Episode {job['episode']}: skipping staged candidate with untagged or inconclusive audio")
-        job.update(status="waiting", nzbid=None)
-        save()
+    try:
+        language = audio(path)
+    except (ValueError, subprocess.CalledProcessError, subprocess.TimeoutExpired):
+        retry_candidate(job, "audio_probe_failed", "Could not probe staged audio")
         return
     if language != "english":
-        job.update(status="waiting", nzbid=None)
-        save()
+        reason = "Staged audio is untagged or inconclusive" if language == "unknown" else "Staged audio has no English track"
+        retry_candidate(job, "staged_audio_" + language, reason)
         return
     rejections = item.get("rejections") or []
     override = (
@@ -345,6 +462,31 @@ def import_verified(job, download):
     ):
         review(job, "Automatic quality override requires the same confirmed non-English library file")
         return
+    try:
+        decode_candidate(path)
+    except (ValueError, subprocess.CalledProcessError):
+        retry_candidate(job, "decode_failed", "Staged file failed full audio/video decode")
+        return
+    except subprocess.TimeoutExpired:
+        retry_candidate(job, "decode_timeout", "Staged file exceeded decode time limit")
+        return
+    if sonarr(f"episode/{job['episode']}").get("episodeFileId") != current_file_id:
+        review(job, "Library file changed during staged verification")
+        return
+    if current_file_id == job["file"]:
+        try:
+            protect_original(job, current_file_id)
+        except (OSError, RuntimeError):
+            review(job, "Could not create or verify the original recovery copy")
+            return
+        if sonarr(f"episode/{job['episode']}").get("episodeFileId") != current_file_id:
+            review(job, "Library file changed while making the recovery copy")
+            return
+    elif job.get("quarantine") and Path(job["quarantine"]).is_file():
+        job["recovery_path"] = job["quarantine"]
+    else:
+        review(job, "The original file is missing and no quarantine copy is available")
+        return
     if override:
         print(f"Episode {job['episode']}: importing verified English audio with existing-file quality override")
     file = {key: item[key] for key in ("path", "quality", "releaseGroup") if key in item}
@@ -358,7 +500,7 @@ def import_verified(job, download):
     print(f"Episode {job['episode']}: submitted Sonarr import command {command['id']}")
 
 
-def advance(job, downloads, budget):
+def advance(job, downloads, budget, globally_paused=False):
     status = job["status"]
     if status == "quarantine_pending":
         quarantine(job)
@@ -384,22 +526,22 @@ def advance(job, downloads, budget):
             import_verified(job, entry)
         elif entry["Status"].startswith(("FAILURE/", "DELETED/")):
             print(f"Episode {job['episode']}: NZBGet job {job['nzbid']} ended with {entry['Status']}; will consider another release")
-            job.update(status="waiting", nzbid=None)
-            save()
+            retry_candidate(job, "download_failed", f"NZBGet finished with {entry['Status']}")
         else:
             print(f"Episode {job['episode']}: NZBGet job {job['nzbid']} is {entry['Status']}")
+            check_stall(job, entry, globally_paused)
         return 0
     if status == "import_submitting":
         review(job, "Check Sonarr before retrying the prior import submission")
         return 0
     if status == "importing":
         command = sonarr(f"command/{job['command']}")
-        if command["status"] in ("failed", "aborted"):
-            review(job, "Sonarr import did not complete")
+        if command["status"] in ("failed", "aborted") or command.get("result") == "unsuccessful":
+            review(job, "Sonarr import did not complete; check recovery_path for the original")
         elif command["status"] == "completed":
             file_id = sonarr(f"episode/{job['episode']}").get("episodeFileId")
             if not file_id or file_id == job["file"]:
-                review(job, "Sonarr did not register the replacement")
+                review(job, "Sonarr did not register the replacement; check recovery_path for the original")
             else:
                 file = sonarr(f"episodefile/{file_id}")
                 path = mapped_media(file["path"])
@@ -447,6 +589,12 @@ def run():
     if cfg["DRY_RUN"] not in ("0", "1") or cfg["FILE_POLICY"] not in ("quarantine", "keep") or cfg["SCAN_MODE"] not in ("recent", "backfill", "resume"):
         raise ValueError("Invalid DRY_RUN, FILE_POLICY or SCAN_MODE")
     mappings = media_mappings()
+    if int(cfg["STALL_MINUTES"]) < 0 or int(cfg["DECODE_TIMEOUT_MINUTES"]) < 1:
+        raise ValueError("STALL_MINUTES must be non-negative and DECODE_TIMEOUT_MINUTES must be positive")
+    if any(recovery_dir.resolve().is_relative_to(Path(destination).resolve()) for _, destination in mappings):
+        raise ValueError("Recovery must be outside the mapped libraries")
+    if not dry and not shutil.which(cfg["FFMPEG_BIN"]):
+        raise ValueError("FFmpeg is required for live mode. Configure FFMPEG_BIN on Unraid.")
     if cfg["FILE_POLICY"] == "quarantine" and any(
         Path(cfg["QUARANTINE_DIR"]).resolve().is_relative_to(Path(destination).resolve())
         for _, destination in mappings
@@ -466,7 +614,10 @@ def run():
             print("No matching pending jobs to resume. Check STATE_DIR and TARGET_EPISODE_ID.")
             return
         downloads = []
+        globally_paused = False
         if not dry:
+            status = nzbget("status")
+            globally_paused = bool(status.get("DownloadPaused") or status.get("Download2Paused"))
             downloads = nzbget("listgroups") + nzbget("history")
         unknown_language_count = 0
         for ep in (() if cfg["SCAN_MODE"] == "resume" else discover()):
@@ -513,9 +664,11 @@ def run():
             if target_episode and job["episode"] != int(target_episode):
                 continue
             try:
-                budget -= advance(job, downloads, budget)
+                budget -= advance(job, downloads, budget, globally_paused)
             except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as error:
                 detail = f"HTTP {error.code}" if isinstance(error, HTTPError) else type(error).__name__
+                record_failure(job, "step_error", detail)
+                save()
                 print(f"Episode {job['episode']}: step failed ({detail}); state kept for next run")
 
         if exhausted_jobs:
