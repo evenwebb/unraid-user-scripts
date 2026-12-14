@@ -11,18 +11,28 @@ NZBGET_URL=""
 NZBGET_USERNAME=""
 NZBGET_PASSWORD=""
 DRY_RUN="1" # 1 = preview only; 0 = allow downloads and imports
+ALLOW_MULTI_RELEASES="0" # 1 = consider eligible MULTi releases
+ALLOW_EXISTING_QUALITY_OVERRIDE="0" # 1 = allow existing-file quality override for TARGET_MOVIE_ID in keep mode
+AUTO_EXISTING_QUALITY_OVERRIDE="0" # 1 = override existing-file quality only for confirmed wrong-language originals
+TARGET_MOVIE_ID="" # Optional Radarr movie ID for a single-movie run
 # keep: Leave the current file in the library until a verified replacement is imported.
 # quarantine: Move it out of the library first; requires a same-filesystem QUARANTINE_DIR.
 FILE_POLICY="keep"
-SCAN_MODE="recent" # recent = recent imports only; backfill = scan monitored library files
+SCAN_MODE="recent" # recent = recent imports; backfill = monitored library; resume = saved jobs only
 LOOKBACK_DAYS="7" # Days of import history to check in recent mode
 MAX_ATTEMPTS="3" # Limit on distinct replacement candidates per file
 MAX_DOWNLOADS_PER_RUN="3" # Limit on new staging jobs per run
 RETRY_MINUTES="60" # Minimum wait before another replacement search
+STALL_MINUTES="60" # Pause and retry after this long without download progress; 0 disables
+FFMPEG_BIN="ffmpeg" # Host command used to decode staged audio and video before import
+DECODE_TIMEOUT_MINUTES="30" # Maximum time for a full staged decode
 STATE_DIR="/mnt/user/appdata/radarr-language-guard"
+RECOVERY_DIR="" # Blank = STATE_DIR/recovery; keep outside library paths
 QUARANTINE_DIR="" # Outside every Plex and Radarr library, on the same filesystem
 RADARR_MEDIA_PREFIX="" # Container path for the library
 HOST_MEDIA_PREFIX="" # Corresponding Unraid path
+RADARR_MEDIA_PREFIX_2="" # Optional second library path inside Radarr
+HOST_MEDIA_PREFIX_2="" # Corresponding Unraid path
 NZBGET_STAGING_PREFIX="" # Completed path reported by NZBGet
 HOST_STAGING_PREFIX="" # Same completed path on Unraid
 RADARR_STAGING_PREFIX="" # Same completed path inside Radarr
@@ -33,15 +43,21 @@ export RADARR_URL RADARR_API_KEY NZBGET_URL NZBGET_USERNAME NZBGET_PASSWORD
 export DRY_RUN FILE_POLICY SCAN_MODE LOOKBACK_DAYS MAX_ATTEMPTS MAX_DOWNLOADS_PER_RUN
 export RETRY_MINUTES STATE_DIR QUARANTINE_DIR RADARR_MEDIA_PREFIX HOST_MEDIA_PREFIX
 export NZBGET_STAGING_PREFIX HOST_STAGING_PREFIX RADARR_STAGING_PREFIX STAGING_CATEGORY
+export STALL_MINUTES FFMPEG_BIN DECODE_TIMEOUT_MINUTES RECOVERY_DIR
+export ALLOW_MULTI_RELEASES ALLOW_EXISTING_QUALITY_OVERRIDE AUTO_EXISTING_QUALITY_OVERRIDE TARGET_MOVIE_ID
+export RADARR_MEDIA_PREFIX_2 HOST_MEDIA_PREFIX_2
 umask 077
 exec python3 - <<'PYTHON'
 import base64
 import fcntl
+import hashlib
 import json
 import os
 import re
+import shutil
 import subprocess
 import time
+import tempfile
 from datetime import datetime
 from pathlib import Path
 from urllib.error import HTTPError
@@ -49,6 +65,7 @@ from urllib.request import Request, urlopen
 
 cfg = os.environ
 dry = cfg["DRY_RUN"] == "1"
+target_movie = cfg["TARGET_MOVIE_ID"]
 language_aliases = {
     "english": "en eng", "french": "fr fra fre", "german": "de deu ger",
     "spanish": "es spa", "italian": "it ita", "portuguese": "pt por",
@@ -76,6 +93,7 @@ def current_file(movie):
 unknown = {"", "und", "unk", "unknown", "zxx", "mul", "mis"}
 state_dir = Path(cfg["STATE_DIR"])
 state_file = state_dir / "radarr-jobs.json"
+recovery_dir = Path(cfg["RECOVERY_DIR"]) if cfg["RECOVERY_DIR"] else state_dir / "recovery"
 jobs = {}
 exhausted_jobs = []
 
@@ -120,6 +138,29 @@ def mapped(path, source, destination):
     return Path(destination) / relative
 
 
+def media_mappings():
+    pairs = [(cfg["RADARR_MEDIA_PREFIX"], cfg["HOST_MEDIA_PREFIX"]),
+             (cfg["RADARR_MEDIA_PREFIX_2"], cfg["HOST_MEDIA_PREFIX_2"])]
+    for source, destination in pairs:
+        if (source or destination) and not all(Path(path).is_absolute() for path in (source, destination)):
+            raise ValueError("Each configured media mapping needs two absolute paths")
+    return sorted((pair for pair in pairs if pair[0]),
+                  key=lambda pair: len(Path(pair[0]).parts), reverse=True)
+
+
+def mapped_media(path):
+    candidate = Path(path)
+    if not candidate.is_absolute() or ".." in candidate.parts:
+        return None
+    for source, destination in media_mappings():
+        if candidate.is_relative_to(source):
+            host = mapped(path, source, destination)
+            if host.resolve().is_relative_to(Path(destination).resolve()):
+                return host
+            break
+    return None
+
+
 def audio(path, accepted):
     result = subprocess.run(
         ["ffprobe", "-v", "error", "-select_streams", "a", "-show_entries",
@@ -150,8 +191,108 @@ def alert(job, reason, *, notify_user=True):
 
 def review(job, reason, *, notify_user=True):
     job["status"] = "review"
+    job["review_reason"] = reason
+    record_failure(job, "review", reason)
     save()
     alert(job, reason, notify_user=notify_user)
+
+
+def record_failure(job, code, detail):
+    history = job.setdefault("failures", [])
+    history.append({"code": code, "detail": detail, "time": int(time.time()),
+                    "nzbid": job.get("nzbid"), "release": job.get("candidate_title")})
+    del history[:-30]
+
+
+def retry_candidate(job, code, detail):
+    record_failure(job, code, detail)
+    job.update(status="waiting", nzbid=None,
+               retry_after=time.time() + int(cfg["RETRY_MINUTES"]) * 60)
+    job.pop("download_progress", None)
+    save()
+    print(f"Movie {job['movie']}: {detail}; will consider another release")
+
+
+def decode_candidate(path):
+    probe = subprocess.run(
+        ["ffprobe", "-v", "error", "-show_entries", "format=duration",
+         "-of", "default=noprint_wrappers=1:nokey=1", str(path)],
+        check=True, capture_output=True, text=True, timeout=30,
+    )
+    duration = float(probe.stdout.strip())
+    if not 0 < duration < float("inf"):
+        raise ValueError("Unknown staged duration")
+    decoded = subprocess.run(
+        [cfg["FFMPEG_BIN"], "-nostdin", "-v", "error", "-xerror", "-err_detect", "explode",
+         "-i", str(path), "-map", "0:v:0", "-map", "0:a", "-nostats",
+         "-progress", "pipe:1", "-f", "null", "-"],
+        check=True, capture_output=True, text=True,
+        timeout=int(cfg["DECODE_TIMEOUT_MINUTES"]) * 60,
+    )
+    position = max((int(t) for t in re.findall(r"^out_time_us=(\d+)$", decoded.stdout, re.M)), default=0)
+    if decoded.stderr.strip() or position / 1_000_000 < duration - min(2, duration * 0.05):
+        raise ValueError("Staged decode reported errors or ended early")
+
+
+def digest(path):
+    checksum = hashlib.sha256()
+    with path.open("rb") as handle:
+        for block in iter(lambda: handle.read(1024 * 1024), b""):
+            checksum.update(block)
+    return checksum.hexdigest()
+
+
+def protect_original(job, current_file_id):
+    if current_file_id != job["file"]:
+        return
+    current = radarr(f"moviefile/{current_file_id}")
+    original = mapped_media(current["path"])
+    if original is None or not original.is_file() or original.is_symlink():
+        raise RuntimeError("Original file is unavailable for recovery copy")
+    folder = recovery_dir / str(job["movie"]) / str(current_file_id)
+    folder.mkdir(parents=True, exist_ok=True)
+    target = folder / original.name
+    before = original.stat()
+    signature = lambda st: (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns)
+    if not target.exists():
+        if shutil.disk_usage(folder).free < before.st_size:
+            raise RuntimeError("Insufficient space for recovery copy")
+        with tempfile.NamedTemporaryFile(dir=folder, delete=False) as tmp:
+            temporary = Path(tmp.name)
+        try:
+            shutil.copy2(original, temporary)
+            if digest(temporary) != digest(original) or signature(original.stat()) != signature(before):
+                raise RuntimeError("Recovery copy verification failed")
+            temporary.replace(target)
+        finally:
+            temporary.unlink(missing_ok=True)
+    elif target.is_symlink() or digest(target) != digest(original) or signature(original.stat()) != signature(before):
+        raise RuntimeError("Existing recovery copy does not match original")
+    job["recovery_path"] = str(target)
+    save()
+
+
+def check_stall(job, entry, globally_paused):
+    if (globally_paused or entry["Status"] != "DOWNLOADING"
+            or not int(cfg["STALL_MINUTES"])):
+        if job.pop("download_progress", None) is not None:
+            save()
+        return
+    remaining = entry.get("RemainingSizeLo", entry.get("RemainingSizeMB"))
+    if remaining is None:
+        return
+    if "RemainingSizeHi" in entry and "RemainingSizeLo" in entry:
+        remaining += entry["RemainingSizeHi"] << 32
+    now = time.time()
+    prior = job.get("download_progress")
+    if not prior or prior["remaining"] != remaining or now < prior["since"]:
+        job["download_progress"] = {"remaining": remaining, "since": now}
+        save()
+        return
+    if now - prior["since"] >= int(cfg["STALL_MINUTES"]) * 60:
+        if not nzbget("editqueue", "GroupPause", "", [job["nzbid"]]):
+            raise RuntimeError("NZBGet did not pause stalled job")
+        retry_candidate(job, "download_stalled", "Paused stalled NZBGet download")
 
 
 def quarantine(job):
@@ -170,6 +311,9 @@ def quarantine(job):
 
 
 def discover():
+    if target_movie:
+        yield radarr(f"movie/{target_movie}")
+        return
     if cfg["SCAN_MODE"] == "backfill":
         yield from radarr("movie")
         return
@@ -193,16 +337,70 @@ def release_key(title):
     return re.sub(r"[^a-z0-9]+", "", title.lower())
 
 
+def manual_quality_override(job):
+    return (cfg["ALLOW_EXISTING_QUALITY_OVERRIDE"] == "1" and cfg["FILE_POLICY"] == "keep"
+            and str(job["movie"]) == target_movie)
+
+
+def automatic_quality_override():
+    return cfg["AUTO_EXISTING_QUALITY_OVERRIDE"] == "1" and cfg["FILE_POLICY"] == "keep"
+
+
+def original_audio_is_mismatch(job):
+    movie = radarr(f"movie/{job['movie']}")
+    original = (movie.get("originalLanguage") or {}).get("name", "").lower()
+    if current_file(movie) != job["file"] or not original or original in unknown:
+        return False
+    media = radarr(f"moviefile/{job['file']}")
+    path = mapped_media(media["path"])
+    if path is None or not path.is_file():
+        return False
+    try:
+        return audio(path, job["languages"])[0] == "mismatch"
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return False
+
+
+def quality_only(rejections, prefixes):
+    return (len(rejections) == 1 and isinstance(rejections[0], str)
+            and rejections[0].startswith(prefixes))
+
+
 def queue(job):
     accepted_names = {lang["name"].lower() for lang in job["languages"]}
-    for release in radarr(f"release?movieId={job['movie']}"):
+    auto_allowed = None
+    try:
+        releases = radarr(f"release?movieId={job['movie']}")
+    except OSError as error:
+        detail = f"HTTP {error.code}" if isinstance(error, HTTPError) else type(error).__name__
+        record_failure(job, "search_failed", detail)
+        job["retry_after"] = time.time() + int(cfg["RETRY_MINUTES"]) * 60
+        save()
+        print(f"Movie {job['movie']}: Radarr release search failed ({detail})")
+        return False
+    for release in releases:
         title = release["title"]
         key = release_key(title)
-        if (release.get("protocol") != "usenet" or release.get("rejections")
-                or re.search(r"\bmulti\b", title, re.I) or key in job["attempts"]
+        if (release.get("protocol") != "usenet"
+                or (cfg["ALLOW_MULTI_RELEASES"] == "0" and re.search(r"\bmulti\b", title, re.I))
+                or key in job["attempts"]
                 or not accepted_names.intersection(lang["name"].lower() for lang in release.get("languages", []))):
             continue
+        rejections = release.get("rejections") or []
+        if rejections:
+            if not quality_only(rejections, ("Existing file meets cutoff:",
+                                              "Quality for existing file on disk is of equal or higher preference:",
+                                              "Existing file on disk is of equal or higher preference:")):
+                continue
+            if not manual_quality_override(job):
+                if auto_allowed is None:
+                    auto_allowed = automatic_quality_override() and original_audio_is_mismatch(job)
+                if not auto_allowed:
+                    continue
+            print(f"Movie {job['movie']}: staging candidate with existing-file quality override")
+        job["automatic_quality_override_used"] = bool(rejections) and not manual_quality_override(job)
         job["attempts"].append(key)
+        job["candidate_title"] = title
         job["retry_after"] = time.time() + int(cfg["RETRY_MINUTES"]) * 60
         job["download_key"] = f"radarr-language-guard-{job['movie']}-{len(job['attempts'])}"
         job["status"] = "submitting"
@@ -213,9 +411,7 @@ def queue(job):
             if len(nzb) > 16 * 1024 * 1024 or b"<nzb" not in nzb[:2048]:
                 raise ValueError("Invalid NZB payload")
         except (OSError, ValueError):
-            job["status"] = "waiting"
-            save()
-            print(f"Movie {job['movie']}: candidate NZB unavailable")
+            retry_candidate(job, "nzb_unavailable", "Candidate NZB unavailable")
             return False
         job_id = nzbget("append", title + ".nzb", base64.b64encode(nzb).decode(),
                         cfg["STAGING_CATEGORY"], 0, False, False, job["download_key"],
@@ -227,6 +423,7 @@ def queue(job):
         print(f"Movie {job['movie']}: staged NZBGet job {job_id}")
         return True
     job["search_misses"] = job.get("search_misses", 0) + 1
+    record_failure(job, "no_eligible_release", "No untried release passed the search filters")
     job["retry_after"] = time.time() + int(cfg["RETRY_MINUTES"]) * 60
     save()
     return False
@@ -250,21 +447,62 @@ def import_verified(job, download):
     if not path.resolve().is_relative_to(host.resolve()) or not path.is_file():
         review(job, "Staged media path is unavailable or outside staging")
         return
-    language, verified = audio(path, job["languages"])
-    if language == "unknown":
-        print(f"Movie {job['movie']}: skipping staged candidate with untagged or inconclusive audio")
-        job.update(status="waiting", nzbid=None)
-        save()
+    try:
+        language, verified = audio(path, job["languages"])
+    except (ValueError, subprocess.CalledProcessError, subprocess.TimeoutExpired):
+        retry_candidate(job, "audio_probe_failed", "Could not probe staged audio")
         return
     if language != "acceptable":
-        job.update(status="waiting", nzbid=None)
-        save()
+        retry_candidate(job, "staged_audio_" + language, "Staged audio did not verify as English or original")
         return
-    if item.get("rejections"):
+    rejections = item.get("rejections") or []
+    override = (
+        (manual_quality_override(job) or automatic_quality_override())
+        and len(rejections) == 1 and isinstance(rejections[0], dict)
+        and (
+            rejections[0].get("reason", "").rstrip(".") in (
+                "Not an upgrade for existing movie file", "Not an upgrade for existing movie file(s)"
+            )
+            or rejections[0].get("reason", "").startswith(
+                "Not an upgrade for existing movie file. Existing quality:"
+            )
+        )
+    )
+    if rejections and not override:
         review(job, "Radarr rejected the verified import")
         return
-    if current_file(radarr(f"movie/{job['movie']}")) not in (0, None, job["file"]):
+    current_file_id = current_file(radarr(f"movie/{job['movie']}"))
+    if current_file_id not in (0, None, job["file"]) or (override and current_file_id != job["file"]):
         review(job, "Radarr already has a different file for this movie")
+        return
+    if job.get("automatic_quality_override_used") or (override and not manual_quality_override(job)):
+        if not (automatic_quality_override() and original_audio_is_mismatch(job)):
+            review(job, "Automatic quality override requires the same confirmed wrong-language movie file")
+            return
+    try:
+        decode_candidate(path)
+    except (ValueError, subprocess.CalledProcessError):
+        retry_candidate(job, "decode_failed", "Staged file failed full audio/video decode")
+        return
+    except subprocess.TimeoutExpired:
+        retry_candidate(job, "decode_timeout", "Staged file exceeded decode time limit")
+        return
+    if current_file(radarr(f"movie/{job['movie']}")) != current_file_id:
+        review(job, "Library file changed during staged verification")
+        return
+    if current_file_id == job["file"]:
+        try:
+            protect_original(job, current_file_id)
+        except (OSError, RuntimeError):
+            review(job, "Could not create or verify the original recovery copy")
+            return
+        if current_file(radarr(f"movie/{job['movie']}")) != current_file_id:
+            review(job, "Library file changed while making the recovery copy")
+            return
+    elif job.get("quarantine") and Path(job["quarantine"]).is_file():
+        job["recovery_path"] = job["quarantine"]
+    else:
+        review(job, "The original file is missing and no quarantine copy is available")
         return
     file = {key: item[key] for key in ("path", "quality", "releaseGroup") if key in item}
     file.update(movieId=job["movie"], languages=verified)
@@ -275,7 +513,7 @@ def import_verified(job, download):
     save()
 
 
-def advance(job, downloads, budget):
+def advance(job, downloads, budget, globally_paused=False):
     status = job["status"]
     if status == "quarantine_pending":
         quarantine(job)
@@ -299,23 +537,27 @@ def advance(job, downloads, budget):
         elif entry["Status"].startswith("SUCCESS/"):
             import_verified(job, entry)
         elif entry["Status"].startswith(("FAILURE/", "DELETED/")):
-            job.update(status="waiting", nzbid=None)
-            save()
+            retry_candidate(job, "download_failed", f"NZBGet finished with {entry['Status']}")
+        else:
+            check_stall(job, entry, globally_paused)
         return 0
     if status == "import_submitting":
         review(job, "Check Radarr before retrying the prior import submission")
         return 0
     if status == "importing":
         command = radarr(f"command/{job['command']}")
-        if command["status"] in ("failed", "aborted"):
-            review(job, "Radarr import did not complete")
+        if command["status"] in ("failed", "aborted") or command.get("result") == "unsuccessful":
+            review(job, "Radarr import did not complete; check recovery_path for the original")
         elif command["status"] == "completed":
             file_id = current_file(radarr(f"movie/{job['movie']}"))
             if not file_id or file_id == job["file"]:
                 review(job, "Radarr did not register the replacement")
             else:
                 file = radarr(f"moviefile/{file_id}")
-                path = mapped(file["path"], cfg["RADARR_MEDIA_PREFIX"], cfg["HOST_MEDIA_PREFIX"])
+                path = mapped_media(file["path"])
+                if path is None:
+                    review(job, "Imported library file has no safe media mapping")
+                    return 0
                 if audio(path, job["languages"])[0] != "acceptable":
                     review(job, "Could not verify the imported library file")
                 else:
@@ -334,6 +576,15 @@ def advance(job, downloads, budget):
 
 
 def run():
+    if target_movie and (not target_movie.isascii() or not target_movie.isdecimal() or int(target_movie) < 1):
+        raise ValueError("TARGET_MOVIE_ID must be a positive Radarr movie ID")
+    for flag in ("ALLOW_MULTI_RELEASES", "ALLOW_EXISTING_QUALITY_OVERRIDE", "AUTO_EXISTING_QUALITY_OVERRIDE"):
+        if cfg[flag] not in ("0", "1"):
+            raise ValueError(flag + " must be 0 or 1")
+    if cfg["ALLOW_EXISTING_QUALITY_OVERRIDE"] == "1" and (not target_movie or cfg["FILE_POLICY"] != "keep"):
+        raise ValueError("The existing-file quality override requires TARGET_MOVIE_ID and FILE_POLICY=keep")
+    if cfg["AUTO_EXISTING_QUALITY_OVERRIDE"] == "1" and cfg["FILE_POLICY"] != "keep":
+        raise ValueError("Automatic quality override requires FILE_POLICY=keep")
     required = ["RADARR_URL", "RADARR_API_KEY", "RADARR_MEDIA_PREFIX", "HOST_MEDIA_PREFIX"]
     if not dry:
         required += ["NZBGET_URL", "NZBGET_USERNAME", "NZBGET_PASSWORD", "NZBGET_STAGING_PREFIX",
@@ -342,21 +593,39 @@ def run():
         required.append("QUARANTINE_DIR")
     if missing := [name for name in required if not cfg.get(name)]:
         raise ValueError("Configure: " + ", ".join(missing))
-    if cfg["DRY_RUN"] not in ("0", "1") or cfg["FILE_POLICY"] not in ("quarantine", "keep") or cfg["SCAN_MODE"] not in ("recent", "backfill"):
+    if cfg["DRY_RUN"] not in ("0", "1") or cfg["FILE_POLICY"] not in ("quarantine", "keep") or cfg["SCAN_MODE"] not in ("recent", "backfill", "resume"):
         raise ValueError("Invalid DRY_RUN, FILE_POLICY or SCAN_MODE")
-    if cfg["FILE_POLICY"] == "quarantine" and Path(cfg["QUARANTINE_DIR"]).resolve().is_relative_to(Path(cfg["HOST_MEDIA_PREFIX"]).resolve()):
+    mappings = media_mappings()
+    if cfg["FILE_POLICY"] == "quarantine" and any(
+        Path(cfg["QUARANTINE_DIR"]).resolve().is_relative_to(Path(destination).resolve()) for _, destination in mappings
+    ):
         raise ValueError("Quarantine must be outside the mapped library")
+    if int(cfg["STALL_MINUTES"]) < 0 or int(cfg["DECODE_TIMEOUT_MINUTES"]) < 1:
+        raise ValueError("STALL_MINUTES must be non-negative and DECODE_TIMEOUT_MINUTES must be positive")
+    if any(recovery_dir.resolve().is_relative_to(Path(destination).resolve()) for _, destination in mappings):
+        raise ValueError("Recovery must be outside the mapped library")
+    if not dry and not shutil.which(cfg["FFMPEG_BIN"]):
+        raise ValueError("FFmpeg is required for live mode. Configure FFMPEG_BIN on Unraid.")
     if not dry:
         state_dir.mkdir(parents=True, exist_ok=True)
     with open("/tmp/radarr-radarr-language-guard-workflow.lock", "a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         if state_file.exists():
             jobs.update(json.loads(state_file.read_text()))
+        pending = [job for job in jobs.values() if job["status"] not in ("review", "done")
+                   and (not target_movie or job["movie"] == int(target_movie))]
+        print(f"{'DRY RUN' if dry else 'LIVE'}: {len(pending)} pending job(s) in {state_file}")
+        if cfg["SCAN_MODE"] == "resume" and not pending:
+            print("No matching pending jobs to resume. Check STATE_DIR and TARGET_MOVIE_ID.")
+            return
         downloads = []
+        globally_paused = False
         if not dry:
+            status = nzbget("status")
+            globally_paused = bool(status.get("DownloadPaused") or status.get("Download2Paused"))
             downloads = nzbget("listgroups") + nzbget("history")
         unknown_language_count = 0
-        for movie in discover():
+        for movie in (() if cfg["SCAN_MODE"] == "resume" else discover()):
             movie_id = movie["id"]
             file_id = current_file(movie)
             if not movie["monitored"] or not file_id or str(file_id) in jobs:
@@ -367,9 +636,9 @@ def run():
             if original_name and original_name not in unknown and original.get("id", 0) > 1:
                 accepted.append({"id": original["id"], "name": original["name"]})
             file = radarr(f"moviefile/{file_id}")
-            path = mapped(file["path"], cfg["RADARR_MEDIA_PREFIX"], cfg["HOST_MEDIA_PREFIX"])
-            if not path.resolve().is_relative_to(Path(cfg["HOST_MEDIA_PREFIX"]).resolve()):
-                alert({"movie": movie_id}, "Library file resolves outside the mapped library")
+            path = mapped_media(file["path"])
+            if path is None:
+                print(f"Movie {movie_id}: skipping unmapped library path {file['path']}")
                 continue
             try:
                 language, _ = audio(path, accepted)
@@ -400,10 +669,14 @@ def run():
             return
         budget = int(cfg["MAX_DOWNLOADS_PER_RUN"])
         for job in jobs.values():
+            if target_movie and job["movie"] != int(target_movie):
+                continue
             try:
-                budget -= advance(job, downloads, budget)
+                budget -= advance(job, downloads, budget, globally_paused)
             except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as error:
                 detail = f"HTTP {error.code}" if isinstance(error, HTTPError) else type(error).__name__
+                record_failure(job, "step_error", detail)
+                save()
                 print(f"Movie {job['movie']}: step failed ({detail}); state kept for next run")
 
         if exhausted_jobs:
