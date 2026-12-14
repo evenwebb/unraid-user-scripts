@@ -13,6 +13,7 @@ NZBGET_PASSWORD=""
 DRY_RUN="1" # 1 = preview only; 0 = allow downloads and imports
 ALLOW_MULTI_RELEASES="0" # 0 = skip MULTi titles; 1 = stage eligible MULTi titles for audio verification
 ALLOW_EXISTING_QUALITY_OVERRIDE="0" # 1 = allow the existing-file quality rejection for TARGET_EPISODE_ID in keep mode
+AUTO_EXISTING_QUALITY_OVERRIDE="0" # 1 = allow that rejection automatically only for verified non-English files in keep mode
 TARGET_EPISODE_ID="" # Optional Sonarr episode ID for a single-episode run
 # keep: Leave the current file in the library until a verified replacement is imported.
 # quarantine: Move it out of the library first; requires a same-filesystem QUARANTINE_DIR.
@@ -37,7 +38,7 @@ STAGING_CATEGORY="language-staging"
 export SONARR_URL SONARR_API_KEY NZBGET_URL NZBGET_USERNAME NZBGET_PASSWORD
 export DRY_RUN FILE_POLICY SCAN_MODE LOOKBACK_DAYS MAX_ATTEMPTS MAX_DOWNLOADS_PER_RUN
 export ALLOW_MULTI_RELEASES
-export ALLOW_EXISTING_QUALITY_OVERRIDE
+export ALLOW_EXISTING_QUALITY_OVERRIDE AUTO_EXISTING_QUALITY_OVERRIDE
 export TARGET_EPISODE_ID
 export RETRY_MINUTES STATE_DIR QUARANTINE_DIR SONARR_MEDIA_PREFIX HOST_MEDIA_PREFIX
 export SONARR_MEDIA_PREFIX_2 HOST_MEDIA_PREFIX_2
@@ -212,29 +213,56 @@ def quality_override_enabled(job):
     )
 
 
-def existing_quality_override(job, rejections):
+def automatic_quality_override_enabled():
+    return cfg["AUTO_EXISTING_QUALITY_OVERRIDE"] == "1" and cfg["FILE_POLICY"] == "keep"
+
+
+def existing_file_has_no_english(job):
+    if sonarr(f"episode/{job['episode']}").get("episodeFileId") != job["file"]:
+        return False
+    current = sonarr(f"episodefile/{job['file']}")
+    path = mapped_media(current["path"])
+    if path is None or not path.is_file():
+        return False
+    try:
+        return audio(path) == "non-english"
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return False
+
+
+def existing_quality_override(rejections):
     return (
-        quality_override_enabled(job)
-        and len(rejections) == 1
+        len(rejections) == 1
         and isinstance(rejections[0], str)
         and rejections[0].startswith("Existing file on disk is of equal or higher preference:")
     )
 
 
 def queue(job):
+    auto_override = None
     for release in sonarr(f"release?episodeId={job['episode']}"):
         title = release["title"]
         key = release_key(title)
         rejections = release.get("rejections") or []
-        override = existing_quality_override(job, rejections)
-        if (release.get("protocol") != "usenet" or (rejections and not override)
+        if (release.get("protocol") != "usenet"
                 or (cfg["ALLOW_MULTI_RELEASES"] == "0" and re.search(r"\bmulti\b", title, re.I))
                 or key in job["attempts"]
                 or not any(lang["name"].lower() in english for lang in release.get("languages", []))):
             continue
+        override = False
+        if rejections:
+            if not existing_quality_override(rejections):
+                continue
+            if not quality_override_enabled(job):
+                if auto_override is None:
+                    auto_override = automatic_quality_override_enabled() and existing_file_has_no_english(job)
+                if not auto_override:
+                    continue
+            override = True
         if override:
             print(f"Episode {job['episode']}: staging candidate with existing-file quality override")
         job["attempts"].append(key)
+        job["automatic_quality_override_used"] = override and not quality_override_enabled(job)
         job["retry_after"] = time.time() + int(cfg["RETRY_MINUTES"]) * 60
         job["download_key"] = f"language-guard-{job['episode']}-{len(job['attempts'])}"
         job["status"] = "submitting"
@@ -295,7 +323,7 @@ def import_verified(job, download):
         return
     rejections = item.get("rejections") or []
     override = (
-        quality_override_enabled(job)
+        (quality_override_enabled(job) or automatic_quality_override_enabled())
         and len(rejections) == 1
         and isinstance(rejections[0], dict)
         and rejections[0].get("reason", "").startswith(
@@ -308,6 +336,14 @@ def import_verified(job, download):
     current_file_id = sonarr(f"episode/{job['episode']}").get("episodeFileId")
     if current_file_id not in (0, None, job["file"]) or (override and current_file_id != job["file"]):
         review(job, "Sonarr already has a different file for this episode")
+        return
+    requires_audio_recheck = job.get("automatic_quality_override_used") or (
+        override and not quality_override_enabled(job)
+    )
+    if requires_audio_recheck and not (
+        automatic_quality_override_enabled() and existing_file_has_no_english(job)
+    ):
+        review(job, "Automatic quality override requires the same confirmed non-English library file")
         return
     if override:
         print(f"Episode {job['episode']}: importing verified English audio with existing-file quality override")
@@ -394,6 +430,10 @@ def run():
         raise ValueError("TARGET_EPISODE_ID must be a positive Sonarr episode ID")
     if cfg["ALLOW_EXISTING_QUALITY_OVERRIDE"] not in ("0", "1"):
         raise ValueError("ALLOW_EXISTING_QUALITY_OVERRIDE must be 0 or 1")
+    if cfg["AUTO_EXISTING_QUALITY_OVERRIDE"] not in ("0", "1"):
+        raise ValueError("AUTO_EXISTING_QUALITY_OVERRIDE must be 0 or 1")
+    if cfg["AUTO_EXISTING_QUALITY_OVERRIDE"] == "1" and cfg["FILE_POLICY"] != "keep":
+        raise ValueError("Automatic quality override requires FILE_POLICY=keep")
     if cfg["ALLOW_EXISTING_QUALITY_OVERRIDE"] == "1" and (not target_episode or cfg["FILE_POLICY"] != "keep"):
         raise ValueError("The existing-file quality override requires TARGET_EPISODE_ID and FILE_POLICY=keep")
     required = ["SONARR_URL", "SONARR_API_KEY", "SONARR_MEDIA_PREFIX", "HOST_MEDIA_PREFIX"]

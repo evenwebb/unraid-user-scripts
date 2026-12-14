@@ -23,6 +23,13 @@ the existing file has equal or higher quality preference. It defaults to
 not a quality upgrade, the same setting permits import after the staged
 English audio check and only while the original file is still registered.
 All other rejections still apply.
+
+For scheduled runs, `AUTO_EXISTING_QUALITY_OVERRIDE="1"` applies the
+same quality exception in keep mode without a target episode. The guard
+checks that the registered original file has no English track and has
+conclusive language tags before staging and again before importing.
+The staged replacement still needs a verified English track. Automatic
+override defaults to `0`, and dry run defaults to `1`.
 Create a dedicated NZBGet category and ensure it is outside all Sonarr
 download-client categories and category filters. Both Sonarr and the Unraid
 host must see the completed staging files. The default `FILE_POLICY="keep"`
